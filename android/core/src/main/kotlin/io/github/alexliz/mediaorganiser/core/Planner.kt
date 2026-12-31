@@ -18,31 +18,43 @@ class Planner(
     private val drive: Drive,
     private val deviceId: String,
     private val findings: FindingLog,
+    private val memory: ListMemory,
     private val now: () -> Long = System::currentTimeMillis,
 ) {
     /** Throws [CancelledException], [DriveException], [PhoneException], [BackupException] or [FindingNotSaved]. */
     fun plan(cancel: Cancellation, onProgress: (ScanProgress) -> Unit): BackupPlan {
         cancel.check()
         if (!drive.isPresent()) throw DriveException(DriveError.GONE, "The drive is not connected.")
-        BackupFolder.readId(drive)
+        val backupId = BackupFolder.readId(drive)
             ?: throw BackupException("This is not the backup I know. It may have been erased or moved.")
         val layout = BackupFolder.layout(drive)
         BackupFolder.cleanIncoming(drive, layout)
         val probe = BackupFolder.probe(drive, layout)
         val indexFiles = BackupFolder.readIndex(drive, layout.runs, findings.all(), cancel)
+        val key = notesKey(backupId, drive.place)
+        // Only to tell the user: photos that are no longer on the phone cannot be missed in any other way.
+        val listStatus = compareList(indexFiles.list, memory.recall(key))
+        val copies = memory.copies(key)
+        if (listStatus == ListStatus.INCOMPLETE && !drive.isStillPresent()) {
+            throw DriveException(DriveError.GONE, "The drive disconnected.")
+        }
         val listing = DriveListing(drive).read(indexFiles.index, cancel) { onProgress(ScanProgress.DriveFiles(it)) }
 
         cancel.check()
         val scannedAt = now()
         onProgress(ScanProgress.Phone(0))
         val phoneListing = phone.list(cancel) { onProgress(ScanProgress.Phone(it)) }
-        val plan = Comparison(indexFiles, listing, phoneListing, probe, scannedAt, cancel, onProgress).run()
+        val plan = Comparison(backupId, key, listStatus, copies, indexFiles, listing, phoneListing, probe, scannedAt, cancel, onProgress).run()
         // Listings can be answered from memory after the drive has gone.
         if (!drive.isPresent()) throw DriveException(DriveError.GONE, "The drive disconnected.")
         return plan
     }
 
     private inner class Comparison(
+        private val backupId: String,
+        private val notesKey: String,
+        private val listStatus: ListStatus,
+        private val copies: NotedCopies,
         private val indexFiles: BackupFolder.IndexOnDrive,
         private val listing: DriveListing.Result,
         private val phoneListing: PhoneListing,
@@ -52,6 +64,9 @@ class Planner(
         private val onProgress: (ScanProgress) -> Unit,
     ) {
         private val index = indexFiles.index
+
+        /** Copies that a run reported and that the backup's list does not know. */
+        private val unrecorded = copies.files.filter { it.sha256 !in index.contents }.distinctBy { it.sha256 }
 
         /** One file for each content that is known to be there, and unlisted files that were not read yet, by size. */
         private val present = HashMap<String, DriveListing.Found>()
@@ -78,11 +93,14 @@ class Planner(
         fun run(): BackupPlan {
             sortDriveFiles()
             comparePhone(findUnmatched())
+            val (copyAgain, gone) = findUnrecorded()
             return BackupPlan(
+                backupId = backupId, notesKey = notesKey, list = indexFiles.list, listStatus = listStatus.with(copies, lost = gone.isNotEmpty()),
                 scannedAtMillis = scannedAt, listing = phoneListing,
                 jobs = jobs.sortedWith(compareBy({ it.source.path }, { it.source.volume })),
                 alreadyBackedUp = alreadyBackedUp, links = links, adopted = adopted, damaged = damaged,
-                findings = newFindings.toList(), relied = relied, runFiles = indexFiles.runFiles,
+                findings = newFindings.toList(), relied = relied, copyAgain = copyAgain, notesReadable = copies.allReadable,
+                runFiles = indexFiles.runFiles,
                 empty = empty, tooLarge = tooLarge, issues = issues,
                 bytesNeeded = jobs.sumOf { roundUp(it.source.size) } + RESERVE_BYTES,
                 space = probe.space, occupiedNames = occupiedNames(),
@@ -99,6 +117,19 @@ class Planner(
                 names.getOrPut(it.substringBeforeLast('/', "")) { HashSet() } += it.substringAfterLast('/')
             }
             return names
+        }
+
+        /**
+         * The unrecorded copies that this plan copies again, and those that are lost. The others are still on the drive:
+         * only the end of the run file was lost, as in most disconnects.
+         */
+        private fun findUnrecorded(): Pair<List<StoredFile>, List<StoredFile>> {
+            val toCopy = jobs.mapNotNullTo(HashSet()) { it.sha256 }
+            val (copyAgain, others) = unrecorded.partition { it.sha256 in toCopy }
+            val gone = others.filterNot { it.sha256 in present || adoptUnlisted(Content(it.sha256, it.size)) }
+            // A drive that drops out can look like one that has lost files.
+            if (gone.isNotEmpty() && !drive.isStillPresent()) throw gone()
+            return copyAgain to gone
         }
 
         private fun roundUp(size: Long): Long {
@@ -191,8 +222,9 @@ class Planner(
             val (impossible, possible) = unmatched.partition { probe.refusesLargeFiles && it.size >= LARGE_BYTES }
             tooLarge += impossible
             val sizes = possible.groupingBy { it.size }.eachCount()
+            val unrecordedSizes = unrecorded.mapTo(HashSet()) { it.size }
             val (toHash, new) = possible.partition {
-                it.size in presentSizes || it.size in unlisted || sizes.getValue(it.size) > 1
+                it.size in presentSizes || it.size in unlisted || it.size in unrecordedSizes || sizes.getValue(it.size) > 1
             }
             new.forEach { jobs += CopyJob(listOf(it), sha256 = null) }
 
@@ -235,7 +267,8 @@ class Planner(
                     .also(::countFault)
             }
             val found = readUnlisted[content.sha256] ?: return false
-            adopted += StoredFile(found.path, found.size, content.sha256, scannedAt, dateSource = null)
+            adopted += unrecorded.find { it.sha256 == content.sha256 && it.path.ignoringCase() == found.path.ignoringCase() }
+                ?: StoredFile(found.path, found.size, content.sha256, scannedAt, dateSource = null, adopted = true)
             isThere(content.sha256, found)
             return true
         }
@@ -351,9 +384,6 @@ internal class DriveListing(private val drive: Drive) {
 
     private fun unreliable(): Nothing =
         throw DriveException(DriveError.IO, "The drive did not list its files correctly. Reconnect it and scan again.")
-
-    private fun isClutter(name: String) =
-        name.equals(".DS_Store", ignoreCase = true) || name.equals("Thumbs.db", ignoreCase = true) || name.startsWith("._")
 
     companion object {
         private const val SAMPLES = 3

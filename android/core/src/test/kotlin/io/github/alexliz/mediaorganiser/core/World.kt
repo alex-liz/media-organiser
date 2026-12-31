@@ -3,6 +3,7 @@ package io.github.alexliz.mediaorganiser.core
 import io.github.alexliz.mediaorganiser.core.fake.FakeDisk
 import io.github.alexliz.mediaorganiser.core.fake.FakeDrive
 import io.github.alexliz.mediaorganiser.core.fake.FakeFindings
+import io.github.alexliz.mediaorganiser.core.fake.FakeListMemory
 import io.github.alexliz.mediaorganiser.core.fake.FakePhone
 import org.junit.Assert.assertEquals
 
@@ -13,6 +14,7 @@ class World(val disk: FakeDisk = FakeDisk(), val phone: FakePhone = FakePhone(),
 
     /** On the phone, so it survives [connect]. */
     var findings = FakeFindings()
+    val memory = FakeListMemory()
     var mode = FolderMode.YEAR_MONTH
     var cancelled = false
     val cancel = Cancellation { cancelled }
@@ -26,21 +28,24 @@ class World(val disk: FakeDisk = FakeDisk(), val phone: FakePhone = FakePhone(),
         }
     }
 
+    /** Under this key the phone keeps its notes on the backup. */
+    val key get() = notesKey(BackupFolder.readId(FakeDrive(disk, BACKUP))!!, FakeDrive(disk, BACKUP).place)
+
     fun connect(): FakeDrive = FakeDrive(disk, BACKUP).also { drive = it }
 
     /** Time passes between any two events. */
     private fun tick() = time.also { time += 10 }
 
-    fun plan() = Planner(phone, drive, deviceId, findings, ::tick).plan(cancel) {}
+    fun plan() = Planner(phone, drive, deviceId, findings, memory, ::tick).plan(cancel) {}
 
-    fun check(cancel: Cancellation = this.cancel) = BackupChecker(drive, findings).check(cancel) { _, _ -> }
+    fun check(cancel: Cancellation = this.cancel) = BackupChecker(drive, findings, memory).check(cancel) { _, _ -> }
 
     fun copier(): Copier {
         time += 2_000 // runs are seconds apart, and so are the names of their index files
-        return Copier(phone, drive, DateResolver(TODAY, UTC), mode, deviceId, "Test phone", ::tick)
+        return Copier(phone, drive, memory, DateResolver(TODAY, UTC), mode, deviceId, "Test phone", ::tick)
     }
 
-    fun copy(plan: BackupPlan) = copier().run(plan, cancel, progress)
+    fun copy(plan: BackupPlan) = copier().run(plan, cancel, progress).remember(memory)
 
     fun backup() = copy(plan())
 

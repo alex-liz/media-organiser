@@ -3,8 +3,12 @@ package io.github.alexliz.mediaorganiser.run
 import io.github.alexliz.mediaorganiser.core.BackupFolder
 import io.github.alexliz.mediaorganiser.core.Drive
 import io.github.alexliz.mediaorganiser.core.FolderMode
+import io.github.alexliz.mediaorganiser.core.ListMemory
+import io.github.alexliz.mediaorganiser.core.ListStatus
 import io.github.alexliz.mediaorganiser.core.Outcome
+import io.github.alexliz.mediaorganiser.core.RunFile
 import io.github.alexliz.mediaorganiser.core.StopReason
+import io.github.alexliz.mediaorganiser.core.notesKey
 import io.github.alexliz.mediaorganiser.core.fake.FakeDisk
 import io.github.alexliz.mediaorganiser.core.fake.FakeDrive
 import io.github.alexliz.mediaorganiser.core.fake.FakePhone
@@ -33,9 +37,10 @@ class RunControllerTest {
     @get:Rule
     val timeout: Timeout = Timeout.seconds(30)
 
-    private val disk = FakeDisk()
+    private var disk = FakeDisk()
     private val phone = FakePhone()
-    private val journalFile by lazy { folder.root.resolve("last-run.txt") }
+    private val chosenKey get() = FakeDrive(disk, BackupFolder.NAME).let { notesKey(BackupFolder.readId(it)!!, it.place) }
+    private val journalFile by lazy { Journals(folder.root).file(chosenKey) }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private lateinit var controller: RunController
 
@@ -48,11 +53,11 @@ class RunControllerTest {
     @Volatile
     private var reachable = true
     private var allowService = true
+    private var afterRemember = {}
     private var delayService = false
     private var fault: (io.github.alexliz.mediaorganiser.core.fake.Call) -> Fault? = { null }
     private lateinit var drive: FakeDrive
-    private val journal by lazy { Journal(journalFile) }
-    private val findings by lazy { FindingFile(findingsFile, onAdded = journal::problems) }
+    private val findings by lazy { FindingFile(findingsFile, onAdded = { controller.badCopyFound() }) }
     private val findingsFile by lazy { folder.root.resolve("findings.tsv") }
 
     @Volatile
@@ -63,6 +68,7 @@ class RunControllerTest {
         override val phoneModel = "Test"
         override val folderMode = FolderMode.YEAR_MONTH
         override fun hasFullAccess() = access
+        override val notesKey get() = chosenKey
         override fun openDrive(): ConnectedDrive {
             drive = FakeDrive(disk, BackupFolder.NAME).also { it.fault = fault }
             return object : ConnectedDrive, Drive by drive {
@@ -77,6 +83,13 @@ class RunControllerTest {
         override fun isDriveReachable() = reachable
         override fun phone() = phone
         override val findings = this@RunControllerTest.findings
+        private val files = ListFiles(folder.root)
+        override val lists = object : ListMemory by files {
+            override fun remember(key: String, list: List<RunFile>) {
+                files.remember(key, list)
+                afterRemember()
+            }
+        }
         override fun startService(): Boolean {
             if (allowService && !delayService) controller.onForeground(true)
             return allowService
@@ -85,7 +98,7 @@ class RunControllerTest {
         override fun describe(problem: Problem, detail: String?) = problem.name
     }
 
-    private fun newController() = RunController(FakeEnvironment(), journal, scope, { time }, watchMillis = 5)
+    private fun newController() = RunController(FakeEnvironment(), Journals(folder.root), scope, { time }, watchMillis = 5)
 
     @Before
     fun setUp() {
@@ -119,14 +132,14 @@ class RunControllerTest {
         controller.start(old)
         assertSame(plan, (controller.state.value as RunState.Summary).plan)
         assertEquals(emptyList<String>(), stored())
-        assertNull(controller.lastRun.value)
+        assertNull(controller.notes.value?.lastRun)
 
         controller.start(plan)
         val result = await<RunState.Finished>().result
         assertTrue(result.isComplete)
         assertEquals(listOf("a.jpg", "b.jpg"), stored())
         assertEquals(0, drive.openFiles)
-        assertEquals(true, (controller.lastRun.value as LastRun.Ended).complete)
+        assertEquals(true, (controller.notes.value?.lastRun as LastRun.Ended).complete)
     }
 
     @Test
@@ -167,7 +180,7 @@ class RunControllerTest {
         val result = await<RunState.Finished>().result
         assertEquals(2, result.copied)
         assertFalse(result.isComplete)
-        assertEquals(false, (controller.lastRun.value as LastRun.Ended).complete)
+        assertEquals(false, (controller.notes.value?.lastRun as LastRun.Ended).complete)
     }
 
     @Test
@@ -187,12 +200,12 @@ class RunControllerTest {
     fun `AC-37 an interrupted run is noticed at the next launch and starts nothing`() {
         journalFile.writeText("START 123\n")
         controller = newController()
-        assertEquals(LastRun.Interrupted, controller.lastRun.value)
+        assertEquals(LastRun.Interrupted, controller.notes.value?.lastRun)
         assertEquals(RunState.Idle, controller.state.value)
         controller.start(scanned())
         await<RunState.Finished>()
-        assertTrue(controller.lastRun.value is LastRun.Ended)
-        assertEquals(controller.lastRun.value, newController().lastRun.value)
+        assertTrue(controller.notes.value?.lastRun is LastRun.Ended)
+        assertEquals(controller.notes.value?.lastRun, newController().notes.value?.lastRun)
     }
 
     @Test
@@ -283,7 +296,7 @@ class RunControllerTest {
         assertEquals(StopReason.DRIVE_NOT_RESPONDING, result.stopped)
         assertEquals(1, result.copied)
         assertEquals(1, result.items.count { it.outcome == Outcome.NOT_ATTEMPTED })
-        assertEquals(false, (controller.lastRun.value as LastRun.Ended).complete)
+        assertEquals(false, (controller.notes.value?.lastRun as LastRun.Ended).complete)
         controller.scan()
         assertEquals(RunState.Failed("STILL_BLOCKED"), controller.state.value)
 
@@ -339,7 +352,7 @@ class RunControllerTest {
         assertEquals(1, await<RunState.Checked>().report.damaged.size)
     }
 
-    private fun lastRun() = controller.lastRun.value as LastRun.Ended
+    private fun lastRun() = controller.notes.value?.lastRun as LastRun.Ended
     private fun stored(name: String) = disk.files().keys.first { it.endsWith("/$name") }
     private fun checked() = controller.check().let { await<RunState.Checked>().report }.also { controller.reset() }
 
@@ -362,7 +375,7 @@ class RunControllerTest {
             damage()
             assertTrue(checked().hasProblems)
             assertTrue("$i", lastRun().problemsSince)
-            assertTrue("$i, also after a restart", (newController().lastRun.value as LastRun.Ended).problemsSince)
+            assertTrue("$i, also after a restart", (newController().notes.value?.lastRun as LastRun.Ended).problemsSince)
             backUp()
             assertFalse("$i", lastRun().problemsSince)
         }
@@ -378,7 +391,7 @@ class RunControllerTest {
         controller.check()
         entered.await()
         // As if the app were killed here.
-        assertTrue((newController().lastRun.value as LastRun.Ended).problemsSince)
+        assertTrue((newController().notes.value?.lastRun as LastRun.Ended).problemsSince)
         assertEquals(1, FindingFile(findingsFile).all().size)
         time += 60_000
         while (controller.state.value.isWorking) {
@@ -402,7 +415,7 @@ class RunControllerTest {
         release.countDown()
     }
 
-    private fun lastRunAfterRestart() = newController().lastRun.value as LastRun.Ended
+    private fun lastRunAfterRestart() = newController().notes.value?.lastRun as LastRun.Ended
 
     @Test
     fun `AC-75 a check that is killed after a missing or resized file counts too`() {
@@ -445,7 +458,7 @@ class RunControllerTest {
                 override val findings = FindingFile(findingsFile)
                 override fun startService() = true.also { controller.onForeground(true) }
             },
-            Journal(journalFile), scope, { time }, watchMillis = 5,
+            Journals(folder.root), scope, { time }, watchMillis = 5,
         )
         val plan = scanned()
         assertEquals(listOf("DCIM/a.jpg"), plan.jobs.map { it.source.path })
@@ -525,5 +538,374 @@ class RunControllerTest {
         release.countDown()
         while (drive.openFiles > 0) Thread.sleep(2)
         assertEquals("nothing is written after giving up", written, drive.mutations)
+    }
+
+    private fun runFile() = disk.files().keys.filter { it.endsWith(".tsv") }.maxOf { it }
+    private fun stateFile() = folder.root.listFiles()!!.single { it.name.startsWith("backup-list-") }
+
+    @Test
+    fun `AC-78 a check that misses the newest run file does not match and leaves a mark on Home, until the next backup`() {
+        backUp()
+        phone.put("DCIM/new.jpg", "newest")
+        backUp()
+        assertTrue(checked().allMatch)
+        disk.delete(runFile())
+        disk.delete(stored("new.jpg"))
+        checkBlockedAt("a.jpg") { assertTrue("at once, in case the app is killed", lastRunAfterRestart().problemsSince) }
+        val report = await<RunState.Checked>().report
+        controller.reset()
+        assertEquals(ListStatus.INCOMPLETE, report.list)
+        assertFalse(report.allMatch)
+        assertTrue(lastRun().problemsSince)
+
+        backUp()
+        assertFalse(lastRun().problemsSince)
+        assertTrue(checked().allMatch)
+        assertFalse(lastRun().problemsSince)
+    }
+
+    @Test
+    fun `AC-80 a check without a readable state does not match, and neither does it call the backup bad`() {
+        backUp()
+        val whole = stateFile().readText()
+        for (spoil in listOf({ stateFile().writeText(whole.dropLast(3)) }, { assertTrue(stateFile().delete()) })) {
+            spoil()
+            val report = checked()
+            assertEquals(ListStatus.UNKNOWN, report.list)
+            assertEquals(2, report.checked)
+            assertFalse(report.allMatch)
+            assertFalse(lastRun().problemsSince)
+        }
+        // A scan that finds nothing new is enough to know the list again.
+        controller.scan()
+        assertTrue(await<RunState.Finished>().result.isComplete)
+        controller.reset()
+        assertTrue(checked().allMatch)
+    }
+
+    @Test
+    fun `AC-83 the state is saved before the run counts as complete`() {
+        backUp()
+        phone.put("DCIM/new.jpg", "newest")
+        val plan = scanned()
+        val state = stateFile()
+        val old = state.readText()
+        // The journal can still be written, because its file is there already.
+        phone.onRead = {
+            state.setReadOnly()
+            folder.root.setWritable(false)
+        }
+        try {
+            controller.start(plan)
+            val result = await<RunState.Finished>().result
+            assertEquals(StopReason.LIST_NOT_REMEMBERED, result.stopped)
+            assertEquals(3, stored().size)
+            assertFalse(result.isComplete)
+            assertFalse("nothing claims that it is complete", lastRun().complete)
+            assertEquals(old, state.readText())
+        } finally {
+            folder.root.setWritable(true)
+        }
+    }
+
+    @Test
+    fun `a check that cannot begin because the drive disconnected says to check again, a scan to scan again`() {
+        backUp()
+        for (call in 1..8) {
+            fault = { if (it.number == call) Fault.Disappear else null }
+            controller.check()
+            assertEquals("call $call", RunState.Failed("DRIVE_GONE_BEFORE_CHECK"), await<RunState.Failed>())
+            controller.reset()
+        }
+        controller.scan()
+        assertEquals(RunState.Failed("DRIVE_GONE"), await<RunState.Failed>())
+    }
+
+    /** old.jpg is only on the drive, and the drive loses it together with the run file that lists it. */
+    private fun loseOldPhoto() {
+        backUp()
+        phone.put("DCIM/old.jpg", "old photo")
+        backUp()
+        phone.remove("DCIM/old.jpg")
+        disk.delete(runFile())
+        disk.delete(stored("old.jpg"))
+    }
+
+    private fun scanWithoutNewFiles() = controller.scan().let { await<RunState.Finished>().result }.also { controller.reset() }
+
+    @Test
+    fun `AC-88 and AC-89 a scan that repairs a lost list says so, and Home goes on saying it until the next complete run`() {
+        loseOldPhoto()
+        assertNull(controller.notes.value?.listLostSince)
+        var ifKilled = false
+        // The remembered state was just replaced, and nobody has seen the result.
+        afterRemember = { ifKilled = newController().notes.value?.listLostSince != null }
+        val result = scanWithoutNewFiles()
+        afterRemember = {}
+        assertTrue("the only evidence was erased", ifKilled)
+        assertEquals(ListStatus.INCOMPLETE, result.plan.listStatus)
+        assertTrue(result.isComplete)
+        assertTrue(controller.notes.value?.listLostSince != null)
+
+        assertTrue("the advice still ends clean", checked().allMatch)
+        assertTrue(newController().notes.value?.listLostSince != null)
+
+        phone.put("DCIM/new.jpg", "newest")
+        val plan = scanned()
+        phone.onRead = { controller.cancel() }
+        controller.start(plan)
+        assertFalse(await<RunState.Finished>().result.isComplete)
+        phone.onRead = {}
+        assertTrue("not after an incomplete run", controller.notes.value?.listLostSince != null)
+        backUp()
+        assertNull(controller.notes.value?.listLostSince)
+        assertNull(newController().notes.value?.listLostSince)
+    }
+
+    @Test
+    fun `AC-89 leaving the summary marks Home, and the next scan and check tell it again`() {
+        loseOldPhoto()
+        phone.put("DCIM/new.jpg", "newest")
+        repeat(2) {
+            assertEquals(ListStatus.INCOMPLETE, scanned().listStatus)
+            controller.reset()
+            assertTrue(lastRunAfterRestart().problemsSince)
+        }
+        assertEquals(ListStatus.INCOMPLETE, checked().list)
+        assertEquals(ListStatus.INCOMPLETE, scanned().listStatus)
+    }
+
+    @Test
+    fun `AC-90 ordinary backups leave no note about the list`() {
+        repeat(2) {
+            phone.put("DCIM/$it.jpg", "photo $it")
+            backUp()
+            assertNull(controller.notes.value?.listLostSince)
+            assertFalse(lastRun().problemsSince)
+        }
+    }
+
+    private fun notes() = controller.notes.value
+
+    /** As when the user chooses the drive on Home. */
+    private fun choose(chosen: FakeDisk) {
+        disk = chosen
+        controller.refreshNotes()
+    }
+
+    @Test
+    fun `AC-94 what happens on one drive changes nothing that Home says about another`() {
+        val a = disk
+        val b = FakeDisk().also { BackupFolder.locateOrCreate(FakeDrive(it), null) }
+        loseOldPhoto()
+        assertEquals(ListStatus.INCOMPLETE, checked().list)
+        scanWithoutNewFiles()
+        disk.loseContents(stored("a.jpg"))
+        assertEquals(1, checked().damaged.size)
+        val ofA = notes()!!
+        assertTrue(ofA.listLostSince != null && lastRun().problemsSince)
+
+        choose(b)
+        assertEquals("no last backup on a new drive", BackupNotes(chosenKey, null, null), notes())
+        backUp()
+        val ofB = notes()!!
+        assertTrue(lastRun().complete && !lastRun().problemsSince && ofB.listLostSince == null)
+        assertTrue(checked().allMatch)
+        assertEquals(ofB, notes())
+
+        choose(a)
+        assertEquals("a complete run on B settles nothing on A", ofA, notes())
+        assertEquals("also after a restart", ofA, newController().notes.value)
+        backUp()
+        assertTrue(notes()!!.listLostSince == null && !lastRun().problemsSince)
+        choose(b)
+        assertEquals(ofB, notes())
+        disk.delete(runFile())
+        assertEquals(ListStatus.INCOMPLETE, checked().list)
+        assertTrue(lastRun().problemsSince)
+        choose(a)
+        assertFalse(lastRun().problemsSince)
+        assertTrue(checked().allMatch)
+    }
+
+    @Test
+    fun `AC-94 an interrupted run is only shown for its own drive`() {
+        val a = disk
+        val b = FakeDisk().also { BackupFolder.locateOrCreate(FakeDrive(it), null) }
+        Journals(folder.root).of(chosenKey).start(1)
+        choose(a)
+        assertEquals(LastRun.Interrupted, notes()?.lastRun)
+        choose(b)
+        assertNull(notes()?.lastRun)
+        backUp()
+        choose(a)
+        assertEquals(LastRun.Interrupted, notes()?.lastRun)
+    }
+
+    @Test
+    fun `AC-95 a start that is refused because the storage is full loses no note, and the next scan tells the loss again`() {
+        loseOldPhoto()
+        scanWithoutNewFiles()
+        checked()
+        val before = notes()
+        assertTrue(before?.listLostSince != null)
+        val blocker = folder.root.resolve("${journalFile.name}.partial/x").apply { mkdirs() }
+        controller.scan()
+        assertEquals(RunState.Failed("JOURNAL_NOT_WRITTEN"), await<RunState.Failed>())
+        controller.reset()
+        assertEquals("not interrupted, and still lost", before, notes())
+        assertEquals(before, newController().notes.value)
+
+        disk.delete(runFile())
+        controller.scan()
+        await<RunState.Failed>()
+        controller.reset()
+        blocker.parentFile!!.deleteRecursively()
+        assertEquals("the evidence is still there", ListStatus.INCOMPLETE, scanWithoutNewFiles().plan.listStatus)
+    }
+
+    private fun checkedState() = controller.check().let { await<RunState.Checked>() }.also { controller.reset() }
+
+    @Test
+    fun `AC-92 a match after an incomplete or interrupted backup comes with the news that something is left out`() {
+        backUp()
+        assertFalse(checkedState().lastRunUnfinished)
+
+        phone.put("DCIM/bad.jpg", "cannot be read")
+        phone.unreadable += "DCIM/bad.jpg"
+        controller.start(scanned())
+        assertFalse(await<RunState.Finished>().result.isComplete)
+        controller.reset()
+        checkedState().let { assertTrue(it.report.allMatch && it.lastRunUnfinished) }
+
+        phone.unreadable.clear()
+        backUp()
+        checkedState().let { assertTrue(it.report.allMatch && !it.lastRunUnfinished) }
+
+        Journals(folder.root).of(chosenKey).start(1) // killed
+        checkedState().let { assertTrue(it.report.allMatch && it.lastRunUnfinished) }
+    }
+
+    @Test
+    fun `AC-91 the run file of a cancelled run is missed`() {
+        backUp()
+        phone.put("DCIM/late.jpg", "late")
+        phone.put("DCIM/later.jpg", "later")
+        val plan = scanned()
+        phone.onRead = { if (it.endsWith("later.jpg")) controller.cancel() }
+        controller.start(plan)
+        val result = await<RunState.Finished>().result
+        phone.onRead = {}
+        controller.reset()
+        assertEquals(StopReason.CANCELLED to 1, result.stopped to result.copied)
+        assertTrue(checked().allMatch)
+        disk.delete(runFile())
+        disk.delete(stored("late.jpg"))
+        assertEquals(ListStatus.INCOMPLETE, checked().list)
+    }
+
+    /** The result screen names the copied files. If the drive loses them, something has to say so before all is well again. */
+    @Test
+    fun `photos that a disconnected run reported as copied and the drive then lost are not forgotten`() {
+        backUp()
+        phone.put("DCIM/late.jpg", "late")
+        phone.put("DCIM/later.jpg", "later")
+        val plan = scanned()
+        fault = { if (it.name == "write" && it.path.endsWith("2.partial")) Fault.Disappear else null }
+        controller.start(plan)
+        val result = await<RunState.Finished>().result
+        controller.reset()
+        fault = { null }
+        assertEquals(StopReason.DRIVE_GONE to 1, result.stopped to result.copied)
+        disk.delete(runFile())
+        disk.delete(stored("late.jpg"))
+        phone.remove("DCIM/late.jpg") // it was listed under "Copied"
+
+        val next = scanned()
+        controller.start(next)
+        assertTrue(await<RunState.Finished>().result.isComplete)
+        controller.reset()
+        val state = checkedState()
+        val told = next.listStatus == ListStatus.INCOMPLETE || notes()?.listLostSince != null || state.lastRunUnfinished
+        assertTrue("a match, and nothing ever said that late.jpg is gone", told || !state.report.allMatch)
+    }
+
+    private fun copiesFile() = folder.root.listFiles()!!.single { it.name.startsWith("copies-") && it.name.endsWith(".tsv") }
+
+    /** late.jpg is shown as copied, then the drive disconnects and loses it together with the run file. */
+    private fun loseLate() {
+        backUp()
+        phone.put("DCIM/late.jpg", "late")
+        phone.put("DCIM/later.jpg", "later")
+        val plan = scanned()
+        fault = { if (it.name == "write" && it.path.endsWith("2.partial")) Fault.Disappear else null }
+        controller.start(plan)
+        assertEquals(1, await<RunState.Finished>().result.copied)
+        controller.reset()
+        fault = { null }
+        disk.delete(runFile())
+        disk.delete(stored("late.jpg"))
+    }
+
+    @Test
+    fun `AC-96 the loss of a copy of a disconnected run is told like that of a list, also after a restart`() {
+        loseLate()
+        phone.remove("DCIM/late.jpg")
+        controller = newController()
+        assertEquals(ListStatus.INCOMPLETE, checked().list)
+        val next = scanned()
+        assertEquals(ListStatus.INCOMPLETE, next.listStatus)
+        controller.start(next)
+        assertTrue(await<RunState.Finished>().result.isComplete)
+        controller.reset()
+        assertTrue("Home still says it", notes()!!.listLostSince != null)
+        assertEquals("settled", 0, ListFiles(folder.root).copies(chosenKey).files.size)
+        assertTrue(checked().allMatch)
+    }
+
+    @Test
+    fun `AC-97 no alarm stays if the photo is copied again`() {
+        loseLate()
+        val next = scanned()
+        assertEquals(ListStatus.CONFIRMED, next.listStatus)
+        controller.start(next)
+        assertTrue(await<RunState.Finished>().result.isComplete)
+        controller.reset()
+        assertNull(notes()!!.listLostSince)
+        assertTrue(checked().allMatch)
+    }
+
+    @Test
+    fun `AC-98 a copy that cannot be noted stops the backup with that reason`() {
+        backUp()
+        phone.put("DCIM/late.jpg", "late")
+        val plan = scanned()
+        val file = copiesFile()
+        assertTrue(file.delete() && file.mkdir()) // nothing can be written there
+        controller.start(plan)
+        val result = await<RunState.Finished>().result
+        controller.reset()
+        assertEquals(StopReason.COPY_NOT_NOTED to 0, result.stopped to result.copied)
+        assertEquals("unreadable is not none", ListStatus.UNKNOWN, checked().list)
+        assertTrue(file.delete())
+        assertTrue("found on the drive", scanWithoutNewFiles().isComplete)
+        assertEquals("the same file, not a second one", 1, stored().count { it.startsWith("late") })
+        assertTrue(checked().allMatch)
+    }
+
+    @Test
+    fun `AC-101 a copied backup folder has its own notes`() {
+        val a = disk
+        backUp()
+        val ofA = notes()
+        val b = FakeDisk().also { copy -> a.files().forEach(copy::put) }
+        choose(b)
+        assertEquals(BackupNotes(chosenKey, null, null), notes())
+        assertEquals(ListStatus.UNKNOWN, checked().list)
+        assertEquals(ListStatus.UNKNOWN, scanWithoutNewFiles().plan.listStatus)
+        assertTrue(checked().allMatch)
+        choose(a)
+        assertEquals(ofA, notes())
+        assertTrue(checked().allMatch)
     }
 }

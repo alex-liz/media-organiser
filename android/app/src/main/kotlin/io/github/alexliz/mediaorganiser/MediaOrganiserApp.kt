@@ -15,7 +15,8 @@ import io.github.alexliz.mediaorganiser.phone.PhotoAccess
 import io.github.alexliz.mediaorganiser.run.BackupService
 import io.github.alexliz.mediaorganiser.run.ConnectedDrive
 import io.github.alexliz.mediaorganiser.run.FindingFile
-import io.github.alexliz.mediaorganiser.run.Journal
+import io.github.alexliz.mediaorganiser.run.Journals
+import io.github.alexliz.mediaorganiser.run.ListFiles
 import io.github.alexliz.mediaorganiser.run.Problem
 import io.github.alexliz.mediaorganiser.run.RunController
 import io.github.alexliz.mediaorganiser.run.RunEnvironment
@@ -46,11 +47,10 @@ class MediaOrganiserApp : Application() {
     override fun onCreate() {
         super.onCreate()
         chooser = DriveChooser(this)
-        val journal = Journal(File(filesDir, "last-run.txt"))
-        findings = FindingFile(File(filesDir, "findings.tsv"), onAdded = journal::problems)
+        findings = FindingFile(File(filesDir, "findings.tsv"), onAdded = { controller.badCopyFound() })
         controller = RunController(
             environment = AndroidEnvironment(),
-            journal = journal,
+            journals = Journals(filesDir),
             scope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
         )
     }
@@ -67,10 +67,12 @@ class MediaOrganiserApp : Application() {
         override val folderMode get() = this@MediaOrganiserApp.folderMode
 
         override fun hasFullAccess() = PhotoAccess.of(this@MediaOrganiserApp) == PhotoAccess.FULL
+        override val notesKey get() = chooser.chosen()?.notesKey
         override fun openDrive(): ConnectedDrive? = chooser.chosen()?.let(chooser::open)
         override fun isDriveReachable() = chooser.chosen()?.let(chooser::isReachable) == true
         override fun phone() = MediaStorePhone(this@MediaOrganiserApp, excludedVolume = chooser.chosen()?.volumeId)
         override val findings get() = this@MediaOrganiserApp.findings
+        override val lists by lazy { ListFiles(filesDir) }
         override fun startService() = BackupService.start(this@MediaOrganiserApp)
 
         override fun describe(problem: Problem, detail: String?): String {
@@ -79,6 +81,7 @@ class MediaOrganiserApp : Application() {
                 Problem.NO_FULL_ACCESS -> getString(R.string.problem_no_access)
                 Problem.NO_DRIVE -> getString(R.string.problem_no_drive)
                 Problem.DRIVE_GONE -> getString(R.string.problem_drive_gone) + "\n\n" + advice
+                Problem.DRIVE_GONE_BEFORE_CHECK -> getString(R.string.problem_drive_gone_check) + "\n\n" + advice
                 Problem.DRIVE_READ_ONLY -> getString(R.string.drive_read_only)
                 Problem.DRIVE_FULL -> getString(R.string.problem_drive_full)
                 Problem.DRIVE_ERROR -> getString(R.string.problem_drive_error, detail.orEmpty()) + "\n\n" + advice

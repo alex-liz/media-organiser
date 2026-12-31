@@ -15,11 +15,13 @@ import io.github.alexliz.mediaorganiser.core.DocId
 import io.github.alexliz.mediaorganiser.core.DriveException
 import io.github.alexliz.mediaorganiser.core.Space
 import io.github.alexliz.mediaorganiser.core.checkDestination
+import io.github.alexliz.mediaorganiser.core.notesKey
 
 /** The one drive the app backs up to. [root] is the backup folder on it. */
 data class ChosenDrive(val tree: Uri, val root: DocId, val backupId: String, val name: String) {
     /** The filesystem's ID. MediaStore uses it, in lower case, as the volume name. */
     val volumeId: String get() = root.value.substringBefore(':')
+    val notesKey: String get() = notesKey(backupId, root)
     val location: String get() = SafDrive.pathOf(root)
 }
 

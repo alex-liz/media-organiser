@@ -12,10 +12,11 @@ import io.github.alexliz.mediaorganiser.core.FolderMode
 import io.github.alexliz.mediaorganiser.core.fake.FakeDisk
 import io.github.alexliz.mediaorganiser.core.fake.FakeDrive
 import io.github.alexliz.mediaorganiser.core.fake.FakeFindings
+import io.github.alexliz.mediaorganiser.core.fake.FakeListMemory
 import io.github.alexliz.mediaorganiser.core.fake.FakePhone
 import io.github.alexliz.mediaorganiser.core.fake.Fault
 import io.github.alexliz.mediaorganiser.run.ConnectedDrive
-import io.github.alexliz.mediaorganiser.run.Journal
+import io.github.alexliz.mediaorganiser.run.Journals
 import io.github.alexliz.mediaorganiser.run.Problem
 import io.github.alexliz.mediaorganiser.run.RunController
 import io.github.alexliz.mediaorganiser.run.RunEnvironment
@@ -54,6 +55,7 @@ class StallScreenTest {
         override val phoneModel = "Test"
         override val folderMode = FolderMode.YEAR_MONTH
         override fun hasFullAccess() = true
+        override val notesKey = "stall"
         override fun openDrive(): ConnectedDrive {
             drive = FakeDrive(disk, BackupFolder.NAME)
             drive.fault = { if (it.name == "write" && it.path.endsWith("2.partial")) Fault.Block(entered, release) else null }
@@ -66,6 +68,7 @@ class StallScreenTest {
         override fun isDriveReachable() = true
         override fun phone() = phone
         override val findings = FakeFindings()
+        override val lists = FakeListMemory()
         override fun startService() = true.also { controller.onForeground(true) }
         override fun describe(problem: Problem, detail: String?) = problem.name
     }
@@ -78,8 +81,11 @@ class StallScreenTest {
         Device.allowFullAccess()
         val field = MediaOrganiserApp::class.java.getDeclaredField("controller").apply { isAccessible = true }
         val original = field.get(app)
-        val journal = File(app.cacheDir, "stall-journal.txt").apply { delete() }
-        controller = RunController(BlockingEnvironment(), Journal(journal), scope)
+        val journals = File(app.cacheDir, "stall-journals").apply {
+            deleteRecursively()
+            mkdirs()
+        }
+        controller = RunController(BlockingEnvironment(), Journals(journals), scope)
         field.set(app, controller)
         try {
             val intent = Intent(app, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)

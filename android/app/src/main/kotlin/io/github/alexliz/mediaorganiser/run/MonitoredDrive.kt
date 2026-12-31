@@ -54,6 +54,7 @@ class MonitoredDrive(private val drive: ConnectedDrive, private val clock: () ->
     private fun gone() = DriveException(DriveError.GONE, "The drive did not respond.")
 
     override val root get() = drive.root
+    override val place get() = drive.place
     override fun watchConnection() = monitored { drive.watchConnection() }
     override fun isPresent() = !abandoned && timed { drive.isPresent() } && !abandoned
     override fun isStillPresent() = !abandoned && timed { drive.isStillPresent() } && !abandoned

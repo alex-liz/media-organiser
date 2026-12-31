@@ -55,11 +55,13 @@ import io.github.alexliz.mediaorganiser.core.BackupPlan
 import io.github.alexliz.mediaorganiser.core.BackupResult
 import io.github.alexliz.mediaorganiser.core.CheckReport
 import io.github.alexliz.mediaorganiser.core.FolderMode
+import io.github.alexliz.mediaorganiser.core.ListStatus
 import io.github.alexliz.mediaorganiser.core.Outcome
 import io.github.alexliz.mediaorganiser.core.ScanProgress
 import io.github.alexliz.mediaorganiser.core.StopReason
 import io.github.alexliz.mediaorganiser.drive.DriveStatus
 import io.github.alexliz.mediaorganiser.phone.PhotoAccess
+import io.github.alexliz.mediaorganiser.run.BackupNotes
 import io.github.alexliz.mediaorganiser.run.LastRun
 import io.github.alexliz.mediaorganiser.run.RunState
 import io.github.alexliz.mediaorganiser.run.Stall
@@ -93,7 +95,7 @@ fun MainScreen(viewModel: MainViewModel, actions: ScreenActions, offerSettings: 
             is RunState.Copying -> CopyingScreen(current, controller::cancel, controller::stopWaiting)
             is RunState.Finished -> ResultScreen(current.result, actions::openStorageSettings, controller::reset)
             is RunState.Checking -> CheckingScreen(current, controller::cancel, controller::stopWaiting)
-            is RunState.Checked -> CheckedScreen(current.report, actions::openStorageSettings, controller::reset)
+            is RunState.Checked -> CheckedScreen(current.report, current.lastRunUnfinished, actions::openStorageSettings, controller::reset)
             is RunState.Failed -> FailedScreen(current.message, controller::reset)
         }
     }
@@ -104,7 +106,9 @@ fun MainScreen(viewModel: MainViewModel, actions: ScreenActions, offerSettings: 
 @Composable
 private fun HomeScreen(viewModel: MainViewModel, actions: ScreenActions, offerSettings: Boolean) {
     val home by viewModel.home.collectAsStateWithLifecycle()
-    val lastRun by viewModel.lastRun.collectAsStateWithLifecycle()
+    val allNotes by viewModel.notes.collectAsStateWithLifecycle()
+    val notes = notesFor(home.drive?.notesKey, home.status, allNotes)
+    val lastRun = notes?.lastRun
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(lifecycle) { lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) { viewModel.watchHome() } }
 
@@ -115,6 +119,7 @@ private fun HomeScreen(viewModel: MainViewModel, actions: ScreenActions, offerSe
         (lastRun as? LastRun.Ended)?.takeIf { it.problemsSince }?.let { last ->
             item { Warning(stringResource(R.string.problems_since, dateTime(last.atMillis))) }
         }
+        notes?.listLostSince?.let { item { Warning(stringResource(R.string.list_lost_since, dateTime(it))) } }
         item { HomeContent(home, viewModel, actions, offerSettings) }
         (lastRun as? LastRun.Ended)?.takeUnless { it.problemsSince }?.let { last -> item { LastRunText(last) } }
     }
@@ -135,6 +140,10 @@ private fun HomeScreen(viewModel: MainViewModel, actions: ScreenActions, offerSe
         )
     }
 }
+
+/** Never what belongs to another backup than the chosen one, also not while the choice changes. */
+internal fun notesFor(chosenKey: String?, status: DriveStatus?, notes: BackupNotes?): BackupNotes? =
+    notes?.takeIf { it.key == chosenKey && status != DriveStatus.DifferentBackup }
 
 @Composable
 private fun HomeContent(home: HomeState, viewModel: MainViewModel, actions: ScreenActions, offerSettings: Boolean) {
@@ -325,6 +334,7 @@ fun SummaryScreen(plan: BackupPlan, onStart: () -> Unit, onBack: () -> Unit) = P
     if (!plan.fits) {
         item { Warning(stringResource(R.string.summary_no_space, bytes(plan.bytesNeeded), bytes(plan.space.freeBytes))) }
     }
+    listNotes(plan, compared = plan.allIssues.isEmpty() && plan.tooLarge.isEmpty())
     planProblems(plan)
     item {
         Section(R.string.volumes) {
@@ -368,6 +378,8 @@ fun ResultScreen(result: BackupResult, onStorageSettings: () -> Unit, onDone: ()
                 }
             }
         }
+        if (!result.isComplete) item { Warning(stringResource(R.string.incomplete_keep)) }
+        listNotes(plan, compared = result.isComplete)
         if (result.isComplete) item { Body(R.string.complete_note) }
         if (failed.isNotEmpty()) {
             problemList(R.string.failed_title, failed.size, failed.map { it.item.path to it.message })
@@ -401,9 +413,27 @@ private fun reason(result: BackupResult): String = stringResource(
         StopReason.TIME_LIMIT -> R.string.stopped_time
         StopReason.BACKUP_CHANGED -> R.string.stopped_changed
         StopReason.FINDING_NOT_SAVED -> R.string.stopped_finding
+        StopReason.LIST_NOT_REMEMBERED -> R.string.stopped_list
+        StopReason.COPY_NOT_NOTED -> R.string.stopped_note
         StopReason.DRIVE_GONE, null -> if (result.accessStillFull) R.string.incomplete_some else R.string.stopped_access
     },
 )
+
+/** What a scan says about the backup's own list. [compared]: nothing that Android listed on the phone was left out. */
+internal fun listNotes(status: ListStatus, driveHasList: Boolean, compared: Boolean): List<Int> = when (status) {
+    ListStatus.INCOMPLETE -> listOfNotNull(R.string.list_lost, R.string.list_lost_compared.takeIf { compared })
+    ListStatus.UNKNOWN -> if (driveHasList) listOf(R.string.list_unknown) else emptyList()
+    ListStatus.CONFIRMED -> emptyList()
+}
+
+private fun LazyListScope.listNotes(plan: BackupPlan, compared: Boolean) {
+    val notes = listNotes(plan.listStatus, plan.list.isNotEmpty() || !plan.notesReadable, compared)
+    if (notes.isEmpty()) return
+    item {
+        val text = notes.map { stringResource(it) }.joinToString("\n")
+        if (plan.listStatus == ListStatus.INCOMPLETE) Warning(text) else Small(text)
+    }
+}
 
 private fun LazyListScope.planProblems(plan: BackupPlan) {
     if (plan.allIssues.isNotEmpty()) {
@@ -450,18 +480,28 @@ private fun LazyListScope.ejectSteps(onStorageSettings: () -> Unit) = item {
  */
 internal fun checkAdvice(report: CheckReport): List<Int> = buildList {
     if (report.stopped != null) add(R.string.check_not_whole)
+    val list = when (report.list) {
+        ListStatus.INCOMPLETE -> R.string.check_list_incomplete
+        ListStatus.UNKNOWN -> R.string.check_list_unknown
+        ListStatus.CONFIRMED, null -> null
+    }
+    if (list != null) add(list)
     // If the result could not be saved, a backup must wait: the reason shown says so.
-    if (report.hasProblems && report.stopped != StopReason.FINDING_NOT_SAVED) add(R.string.check_repair)
-    if (report.hasProblems) add(if (report.stopped == null) R.string.check_advice else R.string.check_listed_again)
+    val repair = (report.hasBadCopies || list != null) && report.stopped != StopReason.FINDING_NOT_SAVED
+    if (repair) add(R.string.check_repair)
+    if (report.hasBadCopies) add(if (report.stopped == null) R.string.check_advice else R.string.check_listed_again)
+    else if (list != null && report.stopped == null) add(R.string.check_list_advice)
+    if (list != null && repair) add(R.string.check_list_not_on_phone)
 }
 
 @Composable
-fun CheckedScreen(report: CheckReport, onStorageSettings: () -> Unit, onDone: () -> Unit) = Page {
+fun CheckedScreen(report: CheckReport, lastRunUnfinished: Boolean, onStorageSettings: () -> Unit, onDone: () -> Unit) = Page {
     item {
         when {
             report.allMatch -> {
                 Headline(stringResource(R.string.check_match, report.checked))
-                Body(R.string.check_match_text)
+                // Part of the headline, so that nobody takes the match for more than it is.
+                if (lastRunUnfinished) Warning(stringResource(R.string.check_match_unfinished))
             }
             report.stopped != null -> {
                 Heading(R.string.check_stopped)
@@ -479,23 +519,41 @@ fun CheckedScreen(report: CheckReport, onStorageSettings: () -> Unit, onDone: ()
                 Text(stringResource(R.string.check_checked, report.checked))
             }
             else -> {
-                Heading(R.string.check_problems)
+                Heading(if (report.hasProblems) R.string.check_problems else R.string.check_unconfirmed)
                 Text(stringResource(R.string.check_checked, report.checked))
             }
         }
     }
+    val overwritten = report.overwritten.isNotEmpty()
+    if (overwritten && report.allMatch) item { Overwritten(report.overwritten) }
+    if (report.allMatch) item { Body(R.string.check_match_text) }
     // Before the lists, which can be long.
     items(checkAdvice(report)) { Body(it) }
     listOf(
         Triple(R.string.check_damaged, report.damaged, R.string.check_damaged_text),
-        Triple(R.string.check_missing, report.missing, null),
+        Triple(R.string.check_missing, report.missing, R.string.check_missing_text),
         Triple(R.string.check_unreadable, report.unreadable, R.string.check_unreadable_text),
     ).filter { it.second.isNotEmpty() }.forEach { (title, paths, explanation) ->
         problemList(title, paths.size, paths.map { it to null }, explanation)
     }
-    if (report.replaced.isNotEmpty()) item { Small(stringResource(R.string.check_replaced, report.replaced.size)) }
+    // Below everything that needs attention.
+    if (overwritten && !report.allMatch) item { Overwritten(report.overwritten) }
+    if (report.replaced.isNotEmpty()) {
+        item { Small(stringResource(R.string.check_replaced, report.replaced.size)) }
+        items(report.replaced.take(MAX_LISTED)) { Small(it) }
+        if (report.replaced.size > MAX_LISTED) item { Small(stringResource(R.string.and_more, report.replaced.size - MAX_LISTED)) }
+    }
     if (report.stopped.canEject) ejectSteps(onStorageSettings)
     item { MainButton(R.string.done, onDone) }
+}
+
+/** To know, not a problem: so not in the colour of a warning. */
+@Composable
+private fun Overwritten(paths: List<String>) = Section {
+    Text(stringResource(R.string.check_overwritten, paths.size), style = MaterialTheme.typography.titleMedium)
+    paths.take(MAX_LISTED).forEach { Small(it) }
+    if (paths.size > MAX_LISTED) Small(stringResource(R.string.and_more, paths.size - MAX_LISTED))
+    Body(R.string.check_overwritten_text)
 }
 
 @Composable

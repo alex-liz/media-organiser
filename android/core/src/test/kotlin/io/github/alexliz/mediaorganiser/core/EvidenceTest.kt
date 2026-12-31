@@ -285,12 +285,12 @@ class EvidenceTest {
     fun `examining the phone can be cancelled and shows progress`() {
         repeat(250) { world.phone.put("DCIM/many/$it.jpg", "$it") }
         val progress = ArrayList<ScanProgress>()
-        Planner(world.phone, world.drive, "phone-1", world.findings).plan({ false }) { progress += it }
+        Planner(world.phone, world.drive, "phone-1", world.findings, world.memory).plan({ false }) { progress += it }
         val counts = progress.filterIsInstance<ScanProgress.Phone>().map { it.found }
         assertTrue("$counts", counts.takeLast(3) == listOf(0, 100, 200))
         world.connect()
         assertThrows(CancelledException::class.java) {
-            Planner(world.phone, world.drive, "phone-1", world.findings).plan({ world.cancelled }) {
+            Planner(world.phone, world.drive, "phone-1", world.findings, world.memory).plan({ world.cancelled }) {
                 if (it == ScanProgress.Phone(100)) world.cancelled = true
             }
         }

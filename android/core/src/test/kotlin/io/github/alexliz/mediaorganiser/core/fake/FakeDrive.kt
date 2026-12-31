@@ -10,10 +10,14 @@ import io.github.alexliz.mediaorganiser.core.Space
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.CountDownLatch
 
 /** The contents of a drive. They survive when a [FakeDrive], which is one connection to it, ends. */
 class FakeDisk(var freeBytes: Long = 1L shl 40, var maxFileBytes: Long = Long.MAX_VALUE) {
+    /** Another disk with the same contents is another volume. */
+    val volumeId = UUID.randomUUID().toString()
+
     internal sealed class Node(var name: String)
     internal class Folder(name: String) : Node(name) {
         val children = LinkedHashMap<String, Node>()
@@ -95,6 +99,9 @@ data class Call(val number: Int, val name: String, val path: String)
  */
 class FakeDrive(val disk: FakeDisk, rootPath: String = "") : Drive {
     override val root = DocId(rootPath)
+
+    /** As on Android, where every document ID begins with that of the volume. */
+    override val place = DocId("${disk.volumeId}:$rootPath")
     var fault: (Call) -> Fault? = { null }
     var corruptReadBack: (String) -> Boolean = { false }
     var listsAsEmpty: (String) -> Boolean = { false }

@@ -22,6 +22,13 @@ data class CopyJob(val items: List<PhoneItem>, val sha256: String?) {
 data class Link(val item: PhoneItem, val sha256: String)
 
 data class BackupPlan(
+    val backupId: String,
+    /** See [notesKey]. */
+    val notesKey: String,
+    /** The backup's own list as this scan read it. */
+    val list: List<RunFile>,
+    /** Only to tell the user. It changes nothing else in the plan. */
+    val listStatus: ListStatus,
     val scannedAtMillis: Long,
     val listing: PhoneListing,
     val jobs: List<CopyJob>,
@@ -34,6 +41,10 @@ data class BackupPlan(
     val findings: List<Finding>,
     /** Path and size of the copies that earlier backups rest on: one for each content that is already backed up. */
     val relied: Map<String, Long>,
+    /** Noted copies (see [ListMemory.copies]) that the drive has lost, and whose photo is among the [jobs]. */
+    val copyAgain: List<StoredFile>,
+    /** False if some of the noted copies cannot be read any more. */
+    val notesReadable: Boolean,
     /** The names of the index files that this plan is based on. */
     val runFiles: Set<String>,
     val empty: List<PhoneItem>,
@@ -58,6 +69,12 @@ enum class StopReason {
 
     /** Only for a check: a bad copy was found, but the phone could not store that. */
     FINDING_NOT_SAVED,
+
+    /** The phone could not update what it remembers of the backup's list: see [ListMemory]. */
+    LIST_NOT_REMEMBERED,
+
+    /** The phone could not note a copy: see [ListMemory.addCopy]. */
+    COPY_NOT_NOTED,
 }
 
 enum class Outcome { COPIED, FAILED, NOT_ATTEMPTED }
@@ -68,6 +85,8 @@ data class BackupResult(
     val plan: BackupPlan,
     val items: List<ItemResult>,
     val bytesCopied: Long,
+    /** The run file that this run wrote and closed normally, if any, also if the run was stopped. */
+    val written: RunFile?,
     val stopped: StopReason?,
     val accessStillFull: Boolean,
 ) {
@@ -89,11 +108,21 @@ data class CheckReport(
     val damaged: List<String>,
     val missing: List<String>,
     val unreadable: List<String>,
-    /** Copies that were known to be bad before this check, and whose content this check has read intact elsewhere. */
+    /** Copies that are known to be bad or have another size, and whose content this check has read intact elsewhere. */
     val replaced: List<String>,
+    /**
+     * Places where a computer put another photo over a copy, and a later run found and recorded that one: see
+     * [BackupIndex.superseded]. The user has to know, but can do nothing about it, so it is not a problem of the drive.
+     */
+    val overwritten: List<String>,
     val stopped: StopReason?,
+    /** Null if the check did not get far enough to know. */
+    val list: ListStatus?,
 ) {
-    /** [replaced] is not a problem. */
-    val hasProblems: Boolean get() = damaged.isNotEmpty() || missing.isNotEmpty() || unreadable.isNotEmpty()
-    val allMatch: Boolean get() = stopped == null && !hasProblems
+    /** [replaced] and [overwritten] are not problems. */
+    val hasBadCopies: Boolean get() = damaged.isNotEmpty() || missing.isNotEmpty() || unreadable.isNotEmpty()
+
+    /** Something is wrong on the drive. False does not mean that all is well: see [allMatch]. */
+    val hasProblems: Boolean get() = hasBadCopies || list == ListStatus.INCOMPLETE
+    val allMatch: Boolean get() = stopped == null && !hasProblems && list == ListStatus.CONFIRMED && checked > 0
 }

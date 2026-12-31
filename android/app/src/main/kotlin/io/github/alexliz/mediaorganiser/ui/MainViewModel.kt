@@ -43,7 +43,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val chooser get() = app.chooser
     val controller get() = app.controller
     val run = controller.state
-    val lastRun = controller.lastRun
+    val notes = controller.notes
 
     private val mutableHome = MutableStateFlow(HomeState(folderMode = app.folderMode))
     val home = mutableHome.asStateFlow()
@@ -65,6 +65,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (before.choosing || run.value != RunState.Idle) return
         val (drive, status) = withContext(Dispatchers.IO) {
             val drive = chooser.chosen()
+            if (drive?.notesKey != notes.value?.key) controller.refreshNotes()
             drive to drive?.let {
                 // Reading the backup's ID each time would keep the disk from sleeping.
                 val known = before.status is DriveStatus.Ready && before.drive == it && chooser.isReachable(it)
@@ -121,7 +122,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } catch (e: RuntimeException) {
                 app.getString(R.string.problem_drive_error, e.message ?: e.javaClass.simpleName)
             }
-            mutableHome.update { it.copy(choosing = false, status = null, justDisconnected = false, message = problem) }
+            val drive = chooser.chosen()
+            controller.refreshNotes()
+            mutableHome.update { it.copy(choosing = false, drive = drive, status = null, justDisconnected = false, message = problem) }
         }
     }
 

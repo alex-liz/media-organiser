@@ -15,10 +15,13 @@ import io.github.alexliz.mediaorganiser.core.DriveException
 import io.github.alexliz.mediaorganiser.core.FindingLog
 import io.github.alexliz.mediaorganiser.core.FindingNotSaved
 import io.github.alexliz.mediaorganiser.core.FolderMode
+import io.github.alexliz.mediaorganiser.core.ListMemory
+import io.github.alexliz.mediaorganiser.core.ListStatus
 import io.github.alexliz.mediaorganiser.core.PhoneMedia
 import io.github.alexliz.mediaorganiser.core.Planner
 import io.github.alexliz.mediaorganiser.core.ScanProgress
 import io.github.alexliz.mediaorganiser.core.StopReason
+import io.github.alexliz.mediaorganiser.core.remember
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -41,7 +44,9 @@ sealed interface RunState {
 
     data class Finished(val result: BackupResult) : RunState
     data class Checking(val bytesDone: Long, val bytesTotal: Long, val stall: Stall = Stall.NONE) : RunState
-    data class Checked(val report: CheckReport) : RunState
+
+    /** [lastRunUnfinished]: the last run on this backup was interrupted or not complete. No check can see what it left out. */
+    data class Checked(val report: CheckReport, val lastRunUnfinished: Boolean) : RunState
     data class Failed(val message: String) : RunState
 }
 
@@ -52,7 +57,7 @@ enum class Stall { NONE, WAITING, CAN_ABANDON }
 
 /** Reasons for [RunState.Failed]; the texts are in strings.xml. */
 enum class Problem {
-    NO_FULL_ACCESS, NO_DRIVE, DRIVE_GONE, DRIVE_READ_ONLY, DRIVE_FULL, DRIVE_ERROR, DRIVE_NOT_RESPONDING, STILL_BLOCKED,
+    NO_FULL_ACCESS, NO_DRIVE, DRIVE_GONE, DRIVE_GONE_BEFORE_CHECK, DRIVE_READ_ONLY, DRIVE_FULL, DRIVE_ERROR, DRIVE_NOT_RESPONDING, STILL_BLOCKED,
     JOURNAL_NOT_WRITTEN, SERVICE_REFUSED, TIME_LIMIT, UNEXPECTED,
 }
 
@@ -63,13 +68,19 @@ interface RunEnvironment {
     val folderMode: FolderMode
     fun hasFullAccess(): Boolean
 
-    /** Null if no drive was chosen. */
+    /** The key for the notes on the chosen backup, also while its drive is not connected. Null if none was chosen. */
+    val notesKey: String?
+
+    /** Null if no drive was chosen. The drive only counts as present while it holds the chosen backup. */
     fun openDrive(): ConnectedDrive?
     fun isDriveReachable(): Boolean
     fun phone(): PhoneMedia
 
-    /** The bad copies this phone knows of. */
+    /** The bad copies this phone knows of. A new one has to call [RunController.badCopyFound]. */
     val findings: FindingLog
+
+    /** What this phone remembers of each backup's list. */
+    val lists: ListMemory
 
     /** Asks for the foreground service, which then calls [RunController.onForeground]. False if Android refuses. */
     fun startService(): Boolean
@@ -79,7 +90,7 @@ interface RunEnvironment {
 /** Runs at most one scan, backup or check at a time. One instance per process. */
 class RunController(
     private val environment: RunEnvironment,
-    private val journal: Journal,
+    private val journals: Journals,
     private val scope: CoroutineScope,
     private val clock: () -> Long = { System.nanoTime() / 1_000_000 },
     private val watchMillis: Long = 1_000,
@@ -87,8 +98,10 @@ class RunController(
     private val mutableState = MutableStateFlow<RunState>(RunState.Idle)
     val state: StateFlow<RunState> = mutableState.asStateFlow()
 
-    private val mutableLastRun = MutableStateFlow(journal.read())
-    val lastRun: StateFlow<LastRun?> = mutableLastRun.asStateFlow()
+    private val mutableNotes = MutableStateFlow(environment.notesKey?.let(journals::notes))
+
+    /** About the chosen backup only. Null if there is none. See [refreshNotes]. */
+    val notes: StateFlow<BackupNotes?> = mutableNotes.asStateFlow()
 
     /** Guards everything below and every change of the state. */
     private val lock = Any()
@@ -102,6 +115,10 @@ class RunController(
         @Volatile
         var drive: MonitoredDrive? = null
         var thread: Thread? = null
+
+        /** The notes on the backup that this run works with. A run that copies takes the key from its plan. */
+        @Volatile
+        var journal = environment.notesKey?.let(journals::of)
         var journalOpen = false
 
         /** What to show if the drive never answers. */
@@ -127,15 +144,24 @@ class RunController(
     }
 
     fun check() = begin(RunState.Checking(0, 0)) {
-        withDrive { drive ->
-            val checker = BackupChecker(drive, environment.findings, onProblem = journal::problems)
-            whenAbandoned = { RunState.Checked(checker.snapshot(StopReason.DRIVE_NOT_RESPONDING)) }
+        try {
+            checkDrive()
+        } catch (e: DriveException) {
+            if (e.error == DriveError.GONE) failed(Problem.DRIVE_GONE_BEFORE_CHECK) else throw e
+        }
+    }
+
+    private fun Run.checkDrive(): RunState {
+        return withDrive { drive ->
+            val checker = BackupChecker(drive, environment.findings, environment.lists, onProblem = { journal?.problems() })
+            fun checked(report: CheckReport) = RunState.Checked(report, journal?.read().isUnfinished)
+            whenAbandoned = { checked(checker.snapshot(StopReason.DRIVE_NOT_RESPONDING)) }
             // A drive that drops out and returns must not make a file look damaged.
             drive.watchConnection()
             val report = checker.check(cancellation) { done, total ->
                 update { (it as? RunState.Checking)?.copy(bytesDone = done, bytesTotal = total) ?: it }
             }
-            RunState.Checked(report.copy(stopped = finalReason(report.stopped)))
+            checked(report.copy(stopped = finalReason(report.stopped)))
         }
     }
 
@@ -233,7 +259,7 @@ class RunController(
         if (!environment.hasFullAccess()) return failed(Problem.NO_FULL_ACCESS)
         return withDrive { drive ->
             drive.watchConnection()
-            val planner = Planner(environment.phone(), drive, environment.deviceId, environment.findings)
+            val planner = Planner(environment.phone(), drive, environment.deviceId, environment.findings, environment.lists)
             val plan = planner.plan(cancellation) { progress ->
                 update { (it as? RunState.Scanning)?.copy(progress = progress) ?: it }
             }
@@ -245,15 +271,17 @@ class RunController(
 
     private fun Run.copy(plan: BackupPlan, drive: MonitoredDrive): BackupResult {
         if (!environment.hasFullAccess()) throw BackupException(environment.describe(Problem.NO_FULL_ACCESS))
+        val journal = journals.of(plan.notesKey)
+        this.journal = journal
         try {
-            journal.start(System.currentTimeMillis())
+            journal.start(System.currentTimeMillis(), listLost = plan.listStatus == ListStatus.INCOMPLETE)
         } catch (_: IOException) {
             throw BackupException(environment.describe(Problem.JOURNAL_NOT_WRITTEN))
         }
         journalOpen = true
         val zone = ZoneId.systemDefault()
         val copier = Copier(
-            environment.phone(), drive, DateResolver(LocalDate.now(zone), zone), environment.folderMode,
+            environment.phone(), drive, environment.lists, DateResolver(LocalDate.now(zone), zone), environment.folderMode,
             environment.deviceId, environment.phoneModel,
         )
         whenAbandoned = { RunState.Finished(copier.snapshot(plan, StopReason.DRIVE_NOT_RESPONDING)) }
@@ -264,6 +292,7 @@ class RunController(
             copier.snapshot(plan, StopReason.DRIVE_GONE)
         }
         return result.copy(stopped = finalReason(result.stopped), accessStillFull = environment.hasFullAccess())
+            .remember(environment.lists)
     }
 
     private fun listener(run: Run) = object : CopyListener {
@@ -279,12 +308,20 @@ class RunController(
     private fun note(run: Run, state: RunState) {
         if (run.journalOpen) {
             val result = (state as? RunState.Finished)?.result
-            journal.end(System.currentTimeMillis(), result?.isComplete == true, result?.copied ?: 0, result?.notBackedUp ?: 0)
+            run.journal?.end(System.currentTimeMillis(), result?.isComplete == true, result?.copied ?: 0, result?.notBackedUp ?: 0)
         }
-        if ((state as? RunState.Checked)?.report?.hasProblems == true) journal.problems()
+        if ((state as? RunState.Checked)?.report?.hasProblems == true) run.journal?.problems()
+        // The user may leave the summary. A run without one has its own note.
+        if ((state as? RunState.Summary)?.plan?.listStatus == ListStatus.INCOMPLETE) run.journal?.problems()
         // A scan or check can also have added to the journal while it ran.
-        mutableLastRun.value = journal.read()
+        refreshNotes()
     }
+
+    /** Call this when the run has stored a new finding, so that Home knows of it even if the app is killed now. */
+    fun badCopyFound() = synchronized(lock) { active?.journal?.problems() }
+
+    /** Call this when another drive was chosen. */
+    fun refreshNotes() = synchronized(lock) { mutableNotes.value = environment.notesKey?.let(journals::notes) }
 
     private suspend fun watch(run: Run) {
         while (synchronized(lock) { active === run }) {

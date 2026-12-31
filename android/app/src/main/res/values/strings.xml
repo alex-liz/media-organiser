@@ -44,10 +44,12 @@
     <string name="mode_month">Month (2024/03)</string>
     <string name="mode_day">Day (2024/03/15)</string>
     <string name="last_complete">Last backup: %1$s, complete. New files copied: %2$d. Run Check backup before you delete any photos from the phone.</string>
-    <string name="last_incomplete">Last backup: %1$s, not complete. Copied: %2$d. Not backed up: %3$d.</string>
-    <string name="last_incomplete_no_count">Last backup: %1$s, not complete. Copied: %2$d.</string>
+    <string name="last_incomplete">Last backup: %1$s, not complete. Copied: %2$d. Not backed up: %3$d. Do not delete any photos from the phone yet.</string>
+    <string name="last_incomplete_no_count">Last backup: %1$s, not complete. Copied: %2$d. Do not delete any photos from the phone yet.</string>
     <string name="interrupted">The last backup stopped before it finished. Do not rely on it yet: the last files may be damaged. Connect the drive and scan again. The app then reads those files again and copies what is missing.</string>
-    <string name="problems_since">After the last backup (%1$s), the app found copies on the drive that are missing or that it no longer relies on. Do not delete any photos from the phone. Connect the drive, scan and back up again: photos that are still on the phone are copied again. Then eject the drive, unplug it, connect it again and run a whole Check backup.</string>
+    <!-- Until the next complete backup. %1$s is the time of the scan that found it. -->
+    <string name="list_lost_since">On %1$s, the app found that part of the backup\'s own list on the drive was missing or damaged. Photos that were backed up before that and were no longer on the phone may be missing from the drive. The app cannot tell which, and a Check backup that matches now does not prove that they are there. Look for them on the drive and in any other copy you have. This message stays until the next complete backup.</string>
+    <string name="problems_since">After the last backup (%1$s), the app found problems on the drive: copies or parts of the backup\'s own list are missing or damaged, or there are copies that it no longer relies on. Do not delete any photos from the phone. Connect the drive, scan and back up again: photos that are still on the phone are copied again. Then eject the drive, unplug it, connect it again and run a whole Check backup.</string>
     <string name="check_hint">Check backup reads the copies on the drive again. A scan does not. Before checking, eject the drive, unplug it and connect it again.</string>
     <string name="not_listed">My drive is not listed</string>
     <string name="not_listed_help">The phone can use drives formatted as exFAT or FAT32. Drives formatted for a Mac (APFS, HFS+) or as NTFS usually do not appear, or cannot be written to.\n\nDo not tap \"fix\", \"set up\" or \"format\" if the drive has files you want to keep. They erase it.\n\nA good drive can also be missing after it was disconnected suddenly. Repair it on a computer: Disk Utility → First Aid on a Mac, or chkdsk on Windows.\n\nA portable hard disk may need more power than the phone gives. Try another cable or a powered USB hub.</string>
@@ -86,6 +88,9 @@
     <string name="too_large">Too large for this drive\'s format (4 GB or more), so these cannot be backed up to it: %1$d</string>
     <string name="damaged_title">Copies the app does not rely on: %1$d</string>
     <string name="damaged_text">The app found other contents than it copied, or could not read these files. Some may still be fine. They stay on the drive but are not counted as a backup. Photos that are still on the phone are copied again, unless the drive has another copy that the app counts. If a photo is no longer on the phone, keep the file and try opening it on a computer.</string>
+    <string name="list_lost">Part of the backup\'s own list on the drive was missing or damaged. Photos that were backed up earlier and are no longer on the phone may be missing from the drive. The app cannot tell which. Look for them on the drive and in any other copy you have.</string>
+    <string name="list_lost_compared">Everything that Android listed on this phone was compared with the drive again.</string>
+    <string name="list_unknown">This phone has no notes about the list of the backup in this place yet, or cannot read them. So it cannot tell whether earlier photos that are no longer on the phone are still on the drive.</string>
     <string name="issues_title">Could not be read: %1$d</string>
     <string name="failed_title">Not copied: %1$d</string>
     <string name="not_attempted">Not reached: %1$d</string>
@@ -99,6 +104,7 @@
     <string name="complete_note">New files were read back after copying. A backup does not read all older copies again, so damage to them can go unnoticed. Before you delete any photos from the phone, eject the drive, unplug it, connect it again and run a whole Check backup.</string>
     <string name="disconnected">The drive disconnected. Backup not complete: %1$d of %2$d files copied. Your photos on the phone are untouched. Check the cable, connect the drive and scan again to continue.</string>
     <string name="incomplete">Backup not complete</string>
+    <string name="incomplete_keep">Do not delete any photos from the phone, also not those listed as copied, before a backup is complete and a whole Check backup after it matches.</string>
     <string name="incomplete_count">Photos and videos not backed up: %1$d</string>
     <string name="incomplete_some">Some files could not be backed up.</string>
     <string name="stopped_cancelled">You cancelled it. Scan again to continue.</string>
@@ -109,6 +115,8 @@
     <string name="stopped_index">The list of backed-up files could not be saved on the drive.</string>
     <string name="stopped_changed">The backup on the drive changed after the scan. Scan again: photos that are missing from the drive are then copied again.</string>
     <string name="stopped_finding">The check stopped because its result could not be saved on this phone. Free some storage, then check again before you back up or rely on this backup.</string>
+    <string name="stopped_list">The app could not update its own notes about this backup on the phone. Without them, a later check could miss that files are gone from the drive. Restart the phone, then scan again.</string>
+    <string name="stopped_note">The app could not note a copy on this phone, probably because its storage is full. Without the note, it could not tell you if the drive loses that copy. Free some storage, then scan again.</string>
     <string name="stopped_time">Android\'s time limit for work in the background was reached. Scan again to continue.</string>
     <string name="stopped_access">Access to all photos was withdrawn during the backup.</string>
     <string name="cable_advice">Try another cable or a powered USB hub. If it also disconnects on a computer, do not rely on this drive.</string>
@@ -118,20 +126,29 @@
 
     <!-- Check backup -->
     <string name="check_match">All %1$d files that were read match</string>
-    <string name="check_match_text">For everything in the backup\'s list, this check read a copy that has the content that was copied. This only proves something if the drive was unplugged after the last backup. It says nothing about photos that are not in the backup yet.</string>
+    <string name="check_match_text">For every photo and video that is now in the backup\'s list, this check read a copy that has the content that was copied. This only proves something if the drive was unplugged after the last backup. It says nothing about photos that are not in the backup yet.</string>
+    <string name="check_match_unfinished">But the last backup was not complete, or it stopped before it finished. This check cannot see which photos and videos are left out. Do not delete any photos from the phone, also not those that were listed as copied, before a backup is complete and a whole Check backup after it matches.</string>
     <string name="check_problems">The backup has problems</string>
+    <string name="check_unconfirmed">The check cannot confirm the backup</string>
     <string name="check_stopped">The check did not finish</string>
     <string name="check_checked">Files checked: %1$d</string>
     <string name="check_damaged">Copies the app does not rely on: %1$d</string>
     <string name="check_missing">Missing or moved: %1$d</string>
+    <string name="check_missing_text">There is no file in the place where the app put the copy. If you moved or renamed it on a computer, it may still be on the drive. If the photo is still on the phone, the next scan and backup finds the file or copies the photo again. If not, look for the file on the drive and in any other copy you have.</string>
+    <string name="check_overwritten">Replaced by another photo or video: %1$d</string>
+    <string name="check_overwritten_text">A later backup found another photo or video in this place and recorded that one. The app knows of no other copy of the earlier version on this drive. If that version matters and is still on the phone or elsewhere, keep it.</string>
     <string name="check_unreadable">Could not be read: %1$d</string>
     <string name="check_damaged_text">This check found other contents or another size than was copied, or an earlier check or scan found the copy damaged or could not read it. Some of these files may still be fine. If a photo is no longer on the phone, keep the file and try opening it on a computer. If you changed a listed file yourself on a computer, give it another name there.</string>
     <string name="check_unreadable_text">The app no longer relies on these files, but they may still be fine: a loose cable or a fault of the drive can also be the cause. If a photo is no longer on the phone, keep the file and try opening it on a computer.</string>
-    <string name="check_replaced">Old copies that the app no longer relies on: %1$d. For each of them, this check read a good copy elsewhere on the drive. Nothing needs to be done.</string>
+    <string name="check_replaced">Old copies that the app no longer relies on: %1$d. For each of them, this check read a good copy of what was backed up there, elsewhere on the drive. The app does not know what these files contain now. If you may have changed one on a computer, look at it before you delete it.</string>
     <string name="check_not_whole">The rest of the backup was not checked, so there may be damage that nobody has seen yet. A scan does not find such damage. Do not delete any photos from the phone until a whole Check backup has finished without new problems.</string>
     <string name="check_repair">Scan and back up again: photos that are still on the phone are copied again. Then eject the drive, unplug it, connect it again and run a whole Check backup.</string>
     <string name="check_advice">Do not delete any photos from the phone before that check has finished without new problems. A scan alone is not enough, because it does not read every copy. If a file is listed again, keep its photo on the phone.</string>
     <string name="check_listed_again">If a file is listed again in that check, keep its photo on the phone.</string>
+    <string name="check_list_incomplete">Part of the backup\'s own list on the drive is missing or damaged. So this check cannot tell whether all photos are on the drive.</string>
+    <string name="check_list_unknown">This phone has no notes to compare the backup\'s own list with, or cannot read them. For example, the app was installed again, the backup folder was copied or moved, or no backup has come to its end here yet. That alone is no sign of damage. But this check cannot confirm that the list is complete, so it cannot tell whether all photos are on the drive.</string>
+    <string name="check_list_advice">Do not delete any photos from the phone before that check has finished without problems.</string>
+    <string name="check_list_not_on_phone">Photos that are no longer on the phone cannot be confirmed this way.</string>
     <string name="check_gone">The drive disconnected.</string>
     <string name="check_cancelled">You cancelled it.</string>
     <string name="check_time">Android\'s time limit for work in the background was reached. Check again and keep the app open.</string>
@@ -142,6 +159,7 @@
     <string name="problem_no_access">Access to all photos and videos is needed. Nothing was copied.</string>
     <string name="problem_no_drive">No drive is chosen.</string>
     <string name="problem_drive_gone">The drive disconnected. Your photos on the phone are untouched. Check the cable, connect the drive and scan again.</string>
+    <string name="problem_drive_gone_check">The drive disconnected. Your photos on the phone are untouched. Check the cable, connect the drive and run Check backup again.</string>
     <string name="problem_drive_full">The drive is full.</string>
     <string name="problem_drive_error">The drive reported an error: %1$s</string>
     <string name="problem_not_responding">The drive stopped responding. Unplug it and connect it again.</string>

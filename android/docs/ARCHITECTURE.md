@@ -1,6 +1,6 @@
 # Media Organiser for Android: architecture
 
-Status: version 1 is implemented in `core` and `app` (build steps 1 to 10) and was tested; see `TEST_REPORT.md`. This revision adds the design that fixes the defects found there. **Build steps 11 to 16 and AC-49 to AC-68 are not implemented yet**; everything they rely on is marked **[fix]** where it is specified.
+Status: version 1 (build steps 1 to 10) and the fixes for the defects found in testing (steps 11 to 20, AC-49 to AC-103) are implemented in `core` and `app`. Test results are in `TEST_REPORT.md`. What the fixes changed is marked **[fix]**, **[fix 2]**, **[fix 3]**, **[fix 4]** and **[fix 5]** where it is specified.
 
 **Purpose, in the user's words:** "I want to have this app in my phone and creates backups of my photos and videos connecting an external hard drive into the phone using usb cable."
 
@@ -170,6 +170,58 @@ At Start, the names of the run files must still be those the scan read. If not, 
 
 Same-size changes are not visible in a listing. Only Check backup finds those.
 
+### D19. The phone remembers the backup's list [fix 3]
+A check reads the files that the run files name. If the drive loses the newest run file, or a line of one is damaged, the photos recorded there cannot be missed. They were written at the same time, so they are likely to be lost together. So the phone remembers what the list looked like after its last run, and a check compares.
+
+- **What:** for each backup and place **[fix 5]** (below), the name, size, SHA-256 and number of damaged lines of every run file.
+- **From where:** only what the app itself read or wrote in that run: the run files as the scan read them, and the run's own file hashed as it was written. Reading the drive again afterwards would hide a loss.
+- **When [fix 4]:** after the final listing, and before the journal or the screen says how the run ended. What happens to the old state depends on the end of the run, because the result screen names what was copied, also after an incomplete run:
+  - The run **came to its end** (`stopped` is null and photo access is still full): the new list replaces the old state. The result may be incomplete, because files failed, could not be read or are too large. The run has seen everything that it does not name as failed. This includes a scan with nothing to copy.
+  - The run **was stopped** (cancelled, time limit, drive full, backup changed, access withdrawn and so on): the old state may be the only evidence of a loss, so its entries stay exactly as they are. If the run file was finished and closed, its entry is added. An unknown state stays unknown.
+  - The run was **killed, lost the drive, or could not finish its run file**: the state stays as it was. The noted copies (below) cover what such a run reported **[fix 5]**.
+- **Failures:** the old state is emptied and synced first, then the new one is written to a temporary file, synced and renamed. A crash or a full phone in between leaves nothing known, never the old state. If the old state can be neither emptied nor removed, the run ends with `LIST_NOT_REMEMBERED`, also if it was stopped for another reason, and is not complete: with the old state, a later check would not miss what this run wrote.
+- **A match after an incomplete backup [fix 4]** is possible, or one photo that can never be read would make the advice endless. So the clean check says right below its headline that the last backup was not complete or was interrupted (`RunState.Checked.lastRunUnfinished`, from the journal of this backup).
+- **Rejected [fix 4]:** letting the next scan or check add the run file of a killed run to the state. It could only help if the loss came after that check, and a check would then have to change the state: if saving fails, a good state is gone.
+
+A check calls the list
+- **confirmed** if every remembered run file is there with the same size and SHA-256 and no more damaged lines than remembered, and no other run file has a damaged line. Other run files come from another phone or an interrupted run;
+- **unknown** if nothing is remembered: after reinstalling, after a failed save, or with an unreadable state file;
+- **incomplete** otherwise, also if the list is empty or gone.
+
+Only a confirmed list can end in "match". Damaged lines stay on the drive for good, because run files are never rewritten. The next run that comes to its end compares the photos themselves and remembers those lines, so the check after it can end clean.
+
+**Scans** compare the list in the same way, but only to tell the user. The result is `BackupPlan.listStatus`, and nothing else in the plan depends on it: what counts as backed up is decided by comparing the photos on the phone with what is on the drive. The user has to be told, because a scan that comes to its end repairs the list only for photos that are still on the phone and then replaces the state. Without a warning, nobody would learn that records of older photos were lost, and the next check would match.
+
+**The evidence must outlast the state.** `journal.start` writes `LIST_LOST` on the `START` line, and syncs it, before the run can replace the state. So Home knows of the loss even if the app is killed before anyone sees the result. A scan that is cancelled, fails or is left at the summary leaves the old entries in the state, so the next scan or check reports the loss again. Leaving the summary also sets the `PROBLEMS` line.
+
+**Copies are noted before they are reported [fix 5].** A run can be killed or lose the drive before its run file is closed, and the drive can then lose that file together with the copies, which the result screen or the progress had already counted. So the phone keeps the `F` line of each copy until the remembered list covers it.
+- `Copier` calls `ListMemory.addCopy`, which appends and syncs, after the copy is verified and in its place, and before anything counts or shows it. If that fails, the photo is reported as not copied and the run stops with `COPY_NOT_NOTED`. The file stays on the drive, and the next scan finds it there. Such a run leaves the remembered list alone, because on a full phone an attempt to replace it would only lose it.
+- Every scan and check looks for the SHA-256 of each noted copy among the **current** records. An old record is not enough: its file can have been replaced on a computer, which does not prevent a match.
+  - **Check:** without a record, the list is *incomplete*.
+  - **Scan:** if the photo is still on the phone, it is a job (`BackupPlan.copyAgain`), and nothing is said. If the copy is still on the drive without its record, as after most disconnects, it is adopted. The phone's note is then the record, so it does not count as put there by a computer. Otherwise the list is *incomplete*, after `isStillPresent()`, with everything that follows from it: the text on the summary, `LIST_LOST` and the text on Home.
+- If the notes are damaged or cannot be read, what can be read is compared, and the list is at best *unknown*.
+- **When notes are removed.** Only `remember` does it, and only after a run that came to its end. A crash at each step:
+
+  | Killed after | Left behind | Next scan or check |
+  |---|---|---|
+  | the copy is in its place, before `addCopy` | a file without a record, never reported | the scan finds the file |
+  | `addCopy` | the note | compares it |
+  | the run file is closed | note and record | nothing to say; if both the run file and the copy are lost, the note tells it |
+  | `journal.start` wrote `LIST_LOST` (before all of the above, in the run after a loss) | note and journal | tells it again |
+  | the old list is emptied | note, no list | *unknown*, or *incomplete* if a copy is lost |
+  | the new list is in place | note and list | nothing to say |
+  | the notes are replaced | list | nothing to say; Home still has `LIST_LOST` |
+
+  The notes are replaced only if the new list can be read back. A note stays if its photo was to be copied again and that failed. If they cannot be replaced, the old ones stay, which can only cause an unnecessary message.
+
+Simpler designs were rejected: remembering the unfinished run file by name only (it cannot tell a run file that was lost with its photos from one whose end was lost, and says nothing about what was in it), and a warning until the next complete backup (the next complete backup does not find out that a photo is gone that is no longer on the phone).
+
+**One set of notes for each place [fix 5].** A backup folder that was copied to another drive has the same ID. With shared notes, a backup to one drive would make a check of the other match although it has lost photos. So the remembered list, the noted copies and the journal belong to `notesKey(backupId, place)`. `Drive.place` is the document ID of the backup folder, which is the volume's ID and the path. It is the same whether that folder or its parent was picked; case is ignored. A place without notes is *unknown*, and cannot match until a run has come to its end there. The same happens if the folder is moved or renamed.
+
+**Findings stay as they are.** They apply to exactly one `F` record, wherever the folder is. On a copy of the folder, they can distrust an intact file. That costs one more copy, or a line in every check if the photo is no longer on the phone. The other way round, a key would let the app forget that a copy was bad: a folder is often copied together with its damaged files, or moved.
+
+Rejected: "a damaged line means no match" (no check could end clean again, and a missing file is not noticed); a copy of the state on the drive (it can be lost together with the list).
+
 ### D18. The file itself, not MediaStore's record, decides whether a photo changed [fix]
 An app that edits a photo by path may not tell MediaStore, which then keeps the old size, time and generation. So the planner asks the file system for each file's size and modification time, and uses them **instead of** MediaStore's in everything that follows, including the `S` record.
 
@@ -204,7 +256,7 @@ android/
   core/  plain Kotlin JVM: no Android, coroutine or other dependency
     src/main/kotlin/io/github/alexliz/mediaorganiser/core/
       Model.kt  PhoneMedia.kt  Drive.kt  Destination.kt  DateResolver.kt
-      SafeName.kt  BackupFolder.kt  BackupIndex.kt  Findings.kt [fix]
+      SafeName.kt  BackupFolder.kt  BackupIndex.kt  Findings.kt [fix]  BackupList.kt [fix 3]
       Planner.kt  Copier.kt  BackupChecker.kt
     src/test/kotlin/...  tests, FakePhone, FakeDrive
   app/
@@ -212,8 +264,8 @@ android/
       MediaOrganiserApp.kt  MainActivity.kt
       phone/MediaStorePhone.kt  phone/PhotoAccess.kt
       drive/SafDrive.kt  drive/DriveChooser.kt
-      run/RunController.kt  run/MonitoredDrive.kt  run/BackupService.kt  run/Journal.kt
-      run/FindingFile.kt [fix]
+      run/RunController.kt  run/MonitoredDrive.kt  run/BackupService.kt  run/Journal.kt (with Journals [fix 4])
+      run/FindingFile.kt [fix]  run/ListFiles.kt [fix 3]
       ui/MainViewModel.kt  ui/Screens.kt  ui/Theme.kt
 ```
 
@@ -319,19 +371,24 @@ Each run writes **its own new file** and never modifies earlier ones, so an inte
 ```
 E                                                                     last line: the run closed normally
 F  path  size  sha256  copiedAtMillis  dateSource                     a file in the backup
+                                                                      [fix 5] dateSource is ADOPTED if the app found the file there
 S  sha256  size  deviceId  phoneModel  volume  originalPath
    modifiedSeconds  takenMillis  volumeVersion  generation             where it came from on a phone
 D  path  sha256  copiedAtMillis                                        [fix] the copy of exactly this F record is bad
 ```
 
 ```kotlin
-data class StoredFile(val path: String, val size: Long, val sha256: String, val copiedAtMillis: Long, val dateSource: DateSource?)
+data class StoredFile(val path: String, val size: Long, val sha256: String, val copiedAtMillis: Long, val dateSource: DateSource?,
+                      val adopted: Boolean = false)     // [fix 5]
 data class SourceRecord(val sha256: String, val deviceId: String, val phoneModel: String, val item: PhoneItem)
 class BackupIndex(val files: Map<String, StoredFile>, val sources: Collection<SourceRecord>,
                   val suspect: Set<String>,             // paths to re-read, see below
                   val damaged: Set<String>,             // [fix] paths whose current F record has a finding
                   val findings: Set<Finding>,           // [fix] the D records on the drive
-                  val damagedLines: Int) {
+                  val superseded: List<StoredFile>,     // [fix 3] see below
+                  val displaced: List<StoredFile>,      // [fix 5] see below
+                  val contents: Set<String>,            // [fix 5] the SHA-256 of all current records
+                  val damagedLinesByFile: List<Int>) {  // [fix 3] damagedLines is their sum
     companion object {                                  // run files oldest first; logged: findings from the phone
         fun parse(runFiles: List<List<String>>, logged: Collection<Finding> = emptyList()): BackupIndex
     }
@@ -339,6 +396,7 @@ class BackupIndex(val files: Map<String, StoredFile>, val sources: Collection<So
 class IndexWriter(private val out: DriveOutput, private val now: () -> Long) : Closeable {
     fun add(file: StoredFile); fun add(source: SourceRecord); fun add(finding: Finding)
     fun sync(); fun finish()                            // finish writes E and syncs
+    fun written(name: String): RunFile                  // [fix 3] hashed as it was written
 }
 
 // Findings.kt [fix]
@@ -357,6 +415,8 @@ interface FindingLog {
 - The **current record** of a path, ignoring case, is its last `F` record.
 - **Damaged paths [fix]:** a path is in `damaged` if a finding, from a `D` record or from `logged`, has the path (ignoring case), SHA-256 and `copiedAtMillis` of its current record. Collect all findings before deciding, so that their position does not matter. Never fall back to an older `F` record of the same path: it describes a file that is no longer there.
 - **Suspect files [fix]:** a run file is *unclosed* if its last line is not `E` or if any of its lines is damaged. In an unclosed run file, go back from the last `F` record, adding up sizes, until the total exceeds 8 GiB; all those files, including the one that passes the limit, are suspect. No clock is involved. A path stops being suspect when a later run file has an `F` record for it (which is suspect itself if that run is unclosed) or when it is in `damaged`.
+- **Superseded records [fix 3]:** an `F` record whose path has a later record with other content, if no current record has its own content. This happens if someone puts another photo in the place of a copy on a computer and a run then recognises it there. A check lists these paths as `overwritten` **[fix 4]**.
+- **Replaced or lost [fix 5].** That is only true if the later record says `ADOPTED`: the app found that file and did not put it there. The app itself only uses free names, so if it copied the later file, the drive had lost the old one before. Such records are `displaced`, and a check lists them as `missing`. Records of the committed version have an empty date source both for adopted files and for copies without a date, so they count as `displaced` too. If any later record of a path proves nothing, `displaced` wins. A build without **[fix 5]** counts an `ADOPTED` line as damaged; no such build is in use.
 - The planner re-reads suspect files. If the SHA-256 matches, the unchanged `F` record goes to `adopted`; writing it settles the matter for later runs. If not, or if the file cannot be read, that is a finding (D16). **Never write an `F` record with the SHA-256 of a damaged file.**
 - **Names [fix]:** a run file is named by UTC time, and names decide the order. If the time part is not later than the highest one in `runs/` (consider only names of the form `yyyyMMdd-HHmmss-xxxxxxxx.tsv`), use that one plus one second. Otherwise a clock that is wrong or was set back would make an old record the current one.
 - Write `E` after every run that can still write, including cancelled ones.
@@ -366,7 +426,30 @@ interface FindingLog {
 **The phone's list [fix].** `FindingFile` in `app` implements `FindingLog` on `filesDir/findings.tsv`.
 - `add` does nothing if the finding is already listed. Otherwise it appends a line break, the `D` line and a line break in one write, then syncs. The leading break keeps a line that was cut off by a crash from spoiling the next one. `all` ignores blank and damaged lines.
 - If writing fails, `add` keeps the finding in memory, so scans in the same process still know it, and throws `FindingNotSaved`. Each later `add` first tries to write what is still only in memory.
-- One instance per process, synchronized. It needs no backup ID: a finding only applies where exactly the same `F` record exists.
+- One instance per process, synchronized. It needs no key (D19): a finding only applies where exactly the same `F` record exists.
+
+**The remembered list [fix 3]** (D19):
+```kotlin
+// BackupList.kt
+data class RunFile(val name: String, val size: Long, val sha256: String, val damagedLines: Int)
+enum class ListStatus { CONFIRMED, UNKNOWN, INCOMPLETE }
+class ListNotRemembered(cause: Throwable?) : Exception(cause)
+interface ListMemory {
+    fun recall(key: String): List<RunFile>?                   // null if nothing is known, for whatever reason
+    fun remember(key: String, list: List<RunFile>)            // ListNotRemembered if the old state may still be there
+    fun copies(key: String): NotedCopies                      // [fix 5] this and the next two
+    fun addCopy(key: String, copy: StoredFile)                // returns only once it is safely stored; else CopyNotNoted
+    fun keepCopies(key: String, copies: List<StoredFile>)     // replaces all; if that fails, the old ones stay
+}
+data class NotedCopies(val files: List<StoredFile>, val allReadable: Boolean)
+fun notesKey(backupId: String, place: DocId): String          // [fix 5]
+fun BackupResult.remember(memory: ListMemory): BackupResult   // [fix 4] replaces, adds or does nothing: D19
+```
+`ListFiles` in `app` implements `ListMemory` with one file per backup, `filesDir/backup-list-<hash of the key>.tsv`: the SHA-256 of the rest on the first line, then `size  sha256  damagedLines  name` for each run file. A file that is not exactly as it was written counts as unknown. `BackupPlan` carries `backupId`, `list` and `listStatus`, `BackupResult` carries `written`, and the controller calls `remember` before it writes `END`. `written` is set once the run file is finished and closed, also if the run was stopped **[fix 4]**.
+
+**[fix 5]** The noted copies are in `filesDir/copies-<hash of the key>.tsv`: the number of lines that follow, with a fixed length, then an `F` line for each copy. `addCopy` appends the line, changes the number and syncs once. The CRC of each line shows a change, and the number shows that lines are missing at the end. One line more than counted is accepted, because the app can be killed between the two; nobody was told of that copy. An empty file, a wrong number or a bad line means `allReadable = false`. A line that is added to such a file does not repair it. `keepCopies` replaces the file through a synced temporary file and syncs the folder. A missing file means that nothing is noted.
+
+**Files that a computer adds [fix 4].** When macOS copies files to exFAT or FAT32, it puts a small file `._<name>` next to each of them, also next to the run files. `isClutter` names the files that the app ignores everywhere: `.DS_Store`, `Thumbs.db` and names starting `._`. They are not read as run files, do not count in `runFiles`, and are never deleted, not even in `incoming/`. No copy gets such a name, because `SafeName` puts `_` in front of a leading dot. Any other unexpected `.tsv` file in `runs/` still counts as part of the list.
 
 ### 6.2 Scanning the drive
 List the whole backup folder except `.media-organiser`. Ignore `.DS_Store`, `Thumbs.db` and names starting `._`. If a folder should contain recorded files but none are listed, `find` one of them. If it exists, the listing is unreliable: fail the scan.
@@ -439,6 +522,8 @@ Folders: `2024`, `2024/03` or `2024/03/15`, or `Undated`. Dates are resolved whe
 data class CopyJob(val items: List<PhoneItem>, val sha256: String?)   // the first item is copied
 data class Link(val item: PhoneItem, val sha256: String)              // content on the drive, record missing or old
 data class BackupPlan(
+    val backupId: String, val list: List<RunFile>, val listStatus: ListStatus,   // [fix 3] D19
+    val notesKey: String, val copyAgain: List<StoredFile>, val notesReadable: Boolean,   // [fix 5] D19
     val scannedAtMillis: Long, val listing: PhoneListing,
     val jobs: List<CopyJob>, val alreadyBackedUp: Int,
     val links: List<Link>, val adopted: List<StoredFile>, val damaged: List<String>,
@@ -454,12 +539,15 @@ sealed interface ScanProgress {
     data class Comparing(val bytesDone: Long, val bytesTotal: Long?) : ScanProgress
 }
 class Planner(private val phone: PhoneMedia, private val drive: Drive, private val deviceId: String,
-              private val findings: FindingLog, private val now: () -> Long = System::currentTimeMillis) {
+              private val findings: FindingLog, private val memory: ListMemory,
+              private val now: () -> Long = System::currentTimeMillis) {
     fun plan(cancel: Cancellation, onProgress: (ScanProgress) -> Unit): BackupPlan
 }
 
 enum class StopReason { CANCELLED, DRIVE_GONE, DRIVE_FULL, DRIVE_READ_ONLY, DRIVE_FAULTY, DRIVE_NOT_RESPONDING, INDEX_NOT_SAVED, TIME_LIMIT,
-                  BACKUP_CHANGED, FINDING_NOT_SAVED }                     // [fix] the last one only for a check
+                  BACKUP_CHANGED, FINDING_NOT_SAVED,                      // [fix] the last one only for a check
+                  LIST_NOT_REMEMBERED,                                    // [fix 3] only for a run
+                  COPY_NOT_NOTED }                                        // [fix 5] only for a run
 enum class Outcome { COPIED, FAILED, NOT_ATTEMPTED }
 data class ItemResult(val item: PhoneItem, val outcome: Outcome, val drivePath: String?, val message: String?)
 data class BackupResult(val plan: BackupPlan, val items: List<ItemResult>, val bytesCopied: Long,
@@ -467,7 +555,7 @@ data class BackupResult(val plan: BackupPlan, val items: List<ItemResult>, val b
     val isComplete: Boolean
 }
 interface CopyListener { fun onProgress(done: Int, total: Int, bytesDone: Long, bytesTotal: Long, current: String) }
-class Copier(private val phone: PhoneMedia, private val drive: Drive, private val dates: DateResolver, private val mode: FolderMode,
+class Copier(private val phone: PhoneMedia, private val drive: Drive, private val memory: ListMemory, private val dates: DateResolver, private val mode: FolderMode,
              private val deviceId: String, private val phoneModel: String, private val now: () -> Long = System::currentTimeMillis) {
     fun run(plan: BackupPlan, cancel: Cancellation, listener: CopyListener): BackupResult
 }
@@ -485,6 +573,8 @@ class Copier(private val phone: PhoneMedia, private val drive: Drive, private va
 5. Sync the run file. If the plan had jobs and nothing stopped the run, list the backup folder again (D17). Every path in `plan.relied`, and every file this run copied, must be there with its size, ignoring case. If one is not, the result is `BACKUP_CHANGED`. If the listing fails, it is `DRIVE_GONE` when the drive is gone and `DRIVE_FAULTY` otherwise. Cancelling here gives `CANCELLED`. This listing does not use the index, and it never retries: a doubtful listing must not end in the complete headline.
 6. Write `E` and close the run file, unless the drive is gone. `E` comes after the listing, so that a disconnect during the listing leaves the run unclosed and the next scan re-reads the newest files.
 
+7. **[fix 3, fix 4]** The controller saves the state of the list on the phone, or adds this run file to it (D19).
+
 A run without jobs skips the listing, because it follows its scan at once on the same watched connection.
 
 **Each job**
@@ -496,7 +586,7 @@ A run without jobs skips the listing, because it follows its scan at once on the
 6. Read the temporary file back. A SHA-256 mismatch fails the job; the third mismatch in a run stops it with `DRIVE_FAULTY`.
 7. Resolve the date, create the folder, and choose a free name (`name`, `name_1`, ...).
 8. `rename` inside `incoming/`, then `move` to the date folder. On `NAME_TAKEN`, try the next suffix, up to 50.
-9. `find` the final file and check its size. Then write the `F` record and one `S` record per item in the job.
+9. `find` the final file and check its size. Note the copy on the phone **[fix 5]** (D19). Only then count it as copied, and write the `F` record and one `S` record per item in the job.
 
 If step 8 throws, look first: if the target exists with the right size and the source is gone, it succeeded. On failure or cancellation, delete the temporary file if possible; otherwise the next scan removes it.
 
@@ -519,7 +609,7 @@ sealed interface RunState {
                        val current: String, val cancelling: Boolean, val stall: Stall = Stall.NONE) : RunState
     data class Finished(val result: BackupResult) : RunState
     data class Checking(val bytesDone: Long, val bytesTotal: Long, val stall: Stall = Stall.NONE) : RunState
-    data class Checked(val report: CheckReport) : RunState
+    data class Checked(val report: CheckReport, val lastRunUnfinished: Boolean) : RunState   // [fix 4] D19
     data class Failed(val message: String) : RunState
 }
 enum class Stall { NONE, WAITING, CAN_ABANDON }   // Scanning and Checking carry it too
@@ -528,13 +618,16 @@ class RunController {                  // one instance, held by MediaOrganiserAp
     fun scan(); fun start(plan: BackupPlan); fun check(); fun cancel(); fun stopWaiting(); fun reset()
 }
 data class CheckReport(val checked: Int, val damaged: List<String>, val missing: List<String>,
-                       val unreadable: List<String>, val replaced: List<String>, val stopped: StopReason?)
-class BackupChecker(private val drive: Drive, private val findings: FindingLog, private val onProblem: () -> Unit = {}) {
+                       val unreadable: List<String>, val replaced: List<String>,
+                       val overwritten: List<String>, val stopped: StopReason?,   // [fix 4] rule 7
+                       val list: ListStatus?)                             // [fix 3] null: stopped before it was compared
+class BackupChecker(private val drive: Drive, private val findings: FindingLog, private val memory: ListMemory,
+                    private val onProblem: () -> Unit = {}) {
     fun check(cancel: Cancellation, onProgress: (Long, Long) -> Unit): CheckReport
 }
 ```
 
-- As built, the controller gets everything from Android through the interface `RunEnvironment` (access, drive, phone, service start, texts), has `cancel(reason)` for the time limit, starts work only when the service calls `onForeground(true)`, and publishes `lastRun` from the journal.
+- As built, the controller gets everything from Android through the interface `RunEnvironment` (access, drive, phone, service start, texts), has `cancel(reason)` for the time limit, starts work only when the service calls `onForeground(true)`, and publishes `notes` from the journal of the chosen backup **[fix 4]**.
 - The controller owns one worker. The service supplies the foreground lifetime, notification and wake lock. Refuse a second start. `start` is ignored unless `plan` is the one in `Summary`.
 - **Stall watch:** `MonitoredDrive` wraps `Drive`, including its streams, and records when each call starts and ends. A separate coroutine reads this once a second and updates `stall`. After `stopWaiting()` every further call on that instance throws `GONE`, so the abandoned thread can write nothing more. Run the work on its own thread, not a shared pool.
 - A plan is dropped (`Failed`) if the drive is found unreachable while the summary is shown; this is polled every 2 seconds. It is a convenience. The guarantee is D17.
@@ -544,27 +637,36 @@ class BackupChecker(private val drive: Drive, private val findings: FindingLog, 
 - The notification has a Cancel action and updates at most twice a second. Ask for notification permission at the first scan; refusal does not block it.
 - Before leaving `Copying`, `Scanning` or `Checking`, close every file on the drive.
 
-**Journal:** `filesDir/last-run.txt` holds `START time`, then `END time complete|incomplete copied failed`. `START` with no `END` at launch means the run was interrupted (possibly by D13). If it cannot be written, do not start copying.
+**Journal:** `filesDir/last-run-<hash of the key>.txt` **[fix 4, fix 5]** holds `START time`, then `END time complete|incomplete copied failed`. `START` with no `END` at launch means the run was interrupted (possibly by D13). If it cannot be written, do not start copying.
 
-**[fix]** A third line, `PROBLEMS`, means that bad copies were found after that run. Append it when `FindingLog.add` stores a new finding, when a check finds a missing or resized file (`onProblem`, at once, because these make no finding) **[fix 2]**, and when a check ends, or is abandoned, with a report that has problems. Write it only after a valid `END` line, once. If this fails, ignore it: it only affects the text on Home. `LastRun.Ended` gets `problemsSince: Boolean`. The next `START` replaces the file. `MediaOrganiserApp` creates one `FindingFile(file, onAdded = journal::problems)` and hands it to the controller as `RunEnvironment.findings`; the controller appends the line at the end of a check. `Journal`'s methods are synchronized. After every scan and check, read the journal again and update `lastRun`.
+**One journal for each backup [fix 4].** `Journals(folder).of(key)` gives the journal of a backup in one place **[fix 5]** (`notesKey`, D19), in the same style as `ListFiles`. A run that copies uses the key in its plan, a check and a scan that of the chosen drive, which the app knows even while the drive is not connected. `RunController.notes` holds a `BackupNotes(key, lastRun, listLostSince)` for the chosen backup, and is read again after every run and whenever another drive is chosen. Home shows it only if its key is that of the chosen drive, and not if the connected drive holds another backup (`notesFor`). So a new or newly formatted drive has no last backup, and a run on one drive changes nothing that Home says about another. A `last-run.txt` from an older build is ignored.
+
+**A refused start loses nothing [fix 4].** `start` writes a temporary file, syncs it, renames it over the journal and syncs the folder. If any of this fails, for example because the storage is full, the old notes stay and no copying starts. The folder is synced because a crash of the phone could otherwise undo the rename, and Home would show the run before the interrupted one. If the old notes exist but cannot be read, `start` fails too: they could hold a `LIST_LOST`.
+
+**[fix]** A third line, `PROBLEMS`, means that bad copies, or a list with missing parts **[fix 3]**, were found after that run. Append it when `FindingLog.add` stores a new finding, when a check finds that the list is incomplete (`onProblem`, at once) **[fix 3]**, when a check finds a missing or resized file without a good copy (`onProblem`, at the end of its group, because these make no finding) **[fix 2]**, and when a check ends, or is abandoned, with a report that has problems. Write it only after a valid `END` line, once. If this fails, ignore it: it only affects the text on Home. `LastRun.Ended` gets `problemsSince: Boolean`. The next `START` replaces the file. `MediaOrganiserApp` creates one `FindingFile(file, onAdded = { controller.badCopyFound() })`, which appends the line to the journal of the backup in use **[fix 4]**, and hands it to the controller as `RunEnvironment.findings`; the controller appends the line at the end of a check. `Journal`'s methods are synchronized. After every scan and check, read the journal again and update `notes`.
+
+**[fix 3]** The `START` line ends with `LIST_LOST` if the scan before the run found the list incomplete. If not, but the previous journal still has such a note, it ends with `LIST_LOST_EARLIER <time>`, the time of the scan that found it **[fix 4]**. `Journal.listLostSince()` returns that time with the first note whatever the run's end was, and with the second until the run ends as complete; otherwise null. So Home shows the loss, and since when, until a complete run on the same backup that did not find a loss itself.
 
 `FindingNotSaved` during a scan ends it with the existing message `JOURNAL_NOT_WRITTEN`.
 
 **Check backup** reads every file in the index and compares its SHA-256. It writes nothing on the drive. Rules **[fix]**:
-1. Read the index with `findings.all()`. Group the current records by SHA-256, and take the groups in order of their lowest path.
+1. Read the index with `findings.all()`, and compare the list with what the phone remembers **[fix 3]** (D19). An incomplete list is told at once through `onProblem`, after `isStillPresent()`; if the drive is gone, the check stops with `DRIVE_GONE` and says nothing about the list. Whatever the result, go on and read everything. Only if there are no records and nothing is remembered either: "There is no list of backed-up files to check." Group the current records by SHA-256, and take the groups in order of their lowest path.
 2. For each record, look up the file at its path:
    - no file: remember the path as *absent*
    - path in `damaged` (known before this check): do not read it. See rule 6
-   - size differs from the record: add it to `damaged`. No finding is needed, because a scan does not count such a file either
+   - size differs from the record: see rule 6 **[fix 3]**. No finding is needed, because a scan does not count such a file either
    - otherwise read it. If the SHA-256 matches, the group has a good copy. If it differs, the file is damaged. If it cannot be read, it is unreadable.
 3. After a mismatch or read error, call `isPresent()`. If it is false, stop with `DRIVE_GONE` and record nothing. Otherwise add the path to the report and call `findings.add` before going on. If that throws, stop with `FINDING_NOT_SAVED`.
 4. At the end of a group, the absent paths go to `missing` only if the group has no good copy. So a file that was moved and then recognised by a scan is not reported, and neither is a bad copy the user deleted after it was replaced. If the check stops inside a group, its absent paths are not reported.
 5. The third unreadable file stops the check with `DRIVE_FAULTY`. The next check does not read those files again, and so gets further.
-6. **[fix 2]** A known bad copy goes to `replaced` once **this check** has read a good copy of its group, before or after it; until then, and if there is none, it is in `damaged`. So a check that stops inside a group never calls it replaced. A good copy that is only in the index does not count. Damage that this check finds is always a problem, even if the group has a good copy; the next check knows it, and can call it replaced.
+6. **[fix 2]** A known bad copy, or one whose size differs from its record **[fix 3]**, goes to `replaced` once **this check** has read a good copy of its group, before or after it; until then, and if there is none, it is in `damaged`. So a check that stops inside a group never calls it replaced. A good copy that is only in the index does not count. Damage that this check finds by reading is always a problem, even if the group has a good copy; the next check knows it, and can call it replaced.
+7. **[fix 4]** The paths of superseded records (6.1) go to `overwritten`, before the first file is read, and those of displaced records to `missing`, which is a problem **[fix 5]**. A superseded copy is gone from its place, but someone did that on purpose or by mistake on a computer, and no backup can change it. So it is always told and is not a problem: no `PROBLEMS` line, and it does not prevent a match. The file that is there now is checked like any other, and if it is gone, it is `missing`.
+
+**[fix 3]** `allMatch` needs a confirmed list, and at least one file that was read **[fix 5]**. If the list is confirmed but has no records, for example because the only photo could not be read, the check cannot begin: "There are no backed-up photos or videos to check yet. Scan and back up first." An incomplete list counts as a problem (`hasProblems`, `PROBLEMS`). An unknown one does not, because nothing was found to be wrong, but it does not match either.
 
 `replaced` is not a problem: it does not affect `hasProblems` or `allMatch`, and does not cause a `PROBLEMS` line. Without this, no check could end clean after one bad copy, and the advice in section 10 could never be followed.
 
-`checked` counts files that were read or whose size differed, not the known bad ones.
+`checked` counts files that were read or whose size differed, not the known bad ones, and not those in `replaced`.
 
 It only proves something if the drive was reconnected after copying, so the app says: "Eject the drive, unplug it and connect it again before checking." It is the only strong proof of the backup.
 
@@ -584,11 +686,13 @@ It only proves something if the drive was reconnected after copying, so the app 
 
 An interrupted run adds **[fix]**: "The last backup stopped before it finished. Do not rely on it yet: the last files may be damaged. Connect the drive and scan again. The app then reads those files again and copies what is missing."
 
-If `problemsSince` is set, Home shows this warning instead of the last result **[fix 2]**: "After the last backup (<time>), the app found copies on the drive that are missing or that it no longer relies on. Do not delete any photos from the phone. Connect the drive, scan and back up again: photos that are still on the phone are copied again. Then eject the drive, unplug it, connect it again and run a whole Check backup."
+If `problemsSince` is set, Home shows this warning instead of the last result **[fix 2, fix 3]**: "After the last backup (<time>), the app found problems on the drive: copies or parts of the backup's own list are missing or damaged, or there are copies that it no longer relies on. Do not delete any photos from the phone. Connect the drive, scan and back up again: photos that are still on the phone are copied again. Then eject the drive, unplug it, connect it again and run a whole Check backup."
+
+If `listLostSince` is set, Home also shows, below any warning above **[fix 3, fix 4]**: "On <time>, the app found that part of the backup's own list on the drive was missing or damaged. Photos that were backed up before that and were no longer on the phone may be missing from the drive. The app cannot tell which, and a Check backup that matches now does not prove that they are there. Look for them on the drive and in any other copy you have. This message stays until the next complete backup." It does not replace the last result.
 
 After a complete run, Home says **[fix 2]**: "Last backup: <time>, complete. New files copied: N. Run Check backup before you delete any photos from the phone." Near the button: "Check backup reads the copies on the drive again. A scan does not. Before checking, eject the drive, unplug it and connect it again."
 
-If the last run was incomplete and the number not backed up is 0, leave that number out **[fix]**.
+If the last run was incomplete and the number not backed up is 0, leave that number out **[fix]**. After an incomplete run, the text ends with "Do not delete any photos from the phone yet." **[fix 5]**
 
 | State | Content and actions |
 |---|---|
@@ -604,6 +708,7 @@ If the last run was incomplete and the number not backed up is 0, leave that num
 - Disconnected: "The drive disconnected. Backup not complete: N of M files copied. Your photos on the phone are untouched. Check the cable, connect the drive and scan again to continue." No eject steps; add the advice in D14.
 - `BACKUP_CHANGED` **[fix]**: "Backup not complete. The backup on the drive changed after the scan. Scan again: photos that are missing from the drive are then copied again."
 - Otherwise: "Backup not complete", with the reason and the number not backed up. Never green or a tick.
+- Below both of these, as a warning **[fix 5]**: "Do not delete any photos from the phone, also not those listed as copied, before a backup is complete and a whole Check backup after it matches."
 
 **Deleting photos [fix 2].** No text may say or suggest that a complete backup or a scan is enough to delete photos from the phone: neither sees damage that leaves the size unchanged. Only a whole Check backup after reconnecting the drive does.
 - Below every complete headline, also if nothing was copied: "New files were read back after copying. A backup does not read all older copies again, so damage to them can go unnoticed. Before you delete any photos from the phone, eject the drive, unplug it, connect it again and run a whole Check backup."
@@ -612,14 +717,31 @@ If the last run was incomplete and the number not backed up is 0, leave that num
   2. Any problems, except after `FINDING_NOT_SAVED`, whose text says to check again first: "Scan and back up again: photos that are still on the phone are copied again. Then eject the drive, unplug it, connect it again and run a whole Check backup."
   3. Finished with problems: "Do not delete any photos from the phone before that check has finished without new problems. A scan alone is not enough, because it does not read every copy. If a file is listed again, keep its photo on the phone."
      Stopped with problems: "If a file is listed again in that check, keep its photo on the phone."
-- Clean check: "For everything in the backup's list, this check read a copy that has the content that was copied. This only proves something if the drive was unplugged after the last backup. It says nothing about photos that are not in the backup yet." The headline counts only files that were read, because replaced copies and moved files are not.
+- Clean check: "For every photo and video that is now in the backup's list, this check read a copy that has the content that was copied. This only proves something if the drive was unplugged after the last backup. It says nothing about photos that are not in the backup yet." The headline counts only files that were read, because replaced copies and moved files are not.
+- **Clean check after an unfinished backup [fix 4]**, as a warning right below the headline (D19): "But the last backup was not complete, or it stopped before it finished. This check cannot see which photos and videos are left out. Do not delete any photos from the phone, also not those that were listed as copied, before a backup is complete and a whole Check backup after it matches." **[fix 5]**
+- **Overwritten copies [fix 4]**, on every check, not in the colour of a warning, titled "Replaced by another photo or video: N", with the paths: "A later backup found another photo or video in this place and recorded that one. The app knows of no other copy of the earlier version on this drive. If that version matters and is still on the phone or elsewhere, keep it." With a match it is right below the headline, otherwise below the lists of problems **[fix 5]**.
+- **[fix 3]** The list is not confirmed (D19). The heading is "The backup has problems" for an incomplete list and "The check cannot confirm the backup" for an unknown one without other problems. The advice, in this order:
+  1. If the check stopped, text 1 above.
+  2. Incomplete: "Part of the backup's own list on the drive is missing or damaged. So this check cannot tell whether all photos are on the drive."
+     Unknown: "This phone has no notes to compare the backup's own list with, or cannot read them. For example, the app was installed again, the backup folder was copied or moved, or no backup has come to its end here yet. That alone is no sign of damage. But this check cannot confirm that the list is complete, so it cannot tell whether all photos are on the drive."
+  3. Text 2 above, except after `FINDING_NOT_SAVED`.
+  4. With bad copies, text 3 above. Without, if the check finished: "Do not delete any photos from the phone before that check has finished without problems."
+  5. With text 2: "Photos that are no longer on the phone cannot be confirmed this way."
+- **A lost list, found by a scan [fix 3].** The summary and every finished screen, also the complete one, show it right below the first section, as a warning:
+  - A: "Part of the backup's own list on the drive was missing or damaged. Photos that were backed up earlier and are no longer on the phone may be missing from the drive. The app cannot tell which. Look for them on the drive and in any other copy you have."
+  - B, after A: "Everything that Android listed on this phone was compared with the drive again." On the summary only if no photo was unreadable or too large, on the finished screen only with a complete result.
+- **No notes on this phone, but a list on the drive [fix 3]:** in small print on the summary and the finished screen, no warning: "This phone has no notes about the list of the backup in this place yet, or cannot read them. So it cannot tell whether earlier photos that are no longer on the phone are still on the drive." It appears after reinstalling, on a second phone and after a failed save, until the first run that comes to its end **[fix 4]**. For a new backup nothing is shown, unless there are notes that cannot be read **[fix 5]**.
+- `LIST_NOT_REMEMBERED` **[fix 3]**: "The app could not update its own notes about this backup on the phone. Without them, a later check could miss that files are gone from the drive. Restart the phone, then scan again."
+- `COPY_NOT_NOTED` **[fix 5]**: "The app could not note a copy on this phone, probably because its storage is full. Without the note, it could not tell you if the drive loses that copy. Free some storage, then scan again."
+- A check that cannot begin because the drive disconnected **[fix 3]**: "The drive disconnected. Your photos on the phone are untouched. Check the cable, connect the drive and run Check backup again."
 - A check that reached the time limit: "Android's time limit for work in the background was reached. Check again and keep the app open." A scan does not continue a check.
 
 **Bad copies [fix 2]** (none of these texts says that a file is certainly damaged: D16)
 - Summary and result, titled "Copies the app does not rely on: N": "The app found other contents than it copied, or could not read these files. Some may still be fine. They stay on the drive but are not counted as a backup. Photos that are still on the phone are copied again, unless the drive has another copy that the app counts. If a photo is no longer on the phone, keep the file and try opening it on a computer." This is shown with the complete headline too.
 - Check, damaged list, titled "Copies the app does not rely on: N": "This check found other contents or another size than was copied, or an earlier check or scan found the copy damaged or could not read it. Some of these files may still be fine. If a photo is no longer on the phone, keep the file and try opening it on a computer. If you changed a listed file yourself on a computer, give it another name there."
 - Check, unreadable list, titled "Could not be read: N": "The app no longer relies on these files, but they may still be fine: a loose cable or a fault of the drive can also be the cause. If a photo is no longer on the phone, keep the file and try opening it on a computer."
-- Check, below the lists, if there are any `replaced`: "Old copies that the app no longer relies on: N. For each of them, this check read a good copy elsewhere on the drive. Nothing needs to be done."
+- Check, missing list, titled "Missing or moved: N" **[fix 4]**: "There is no file in the place where the app put the copy. If you moved or renamed it on a computer, it may still be on the drive. If the photo is still on the phone, the next scan and backup finds the file or copies the photo again. If not, look for the file on the drive and in any other copy you have."
+- Check, below the lists, if there are any `replaced`: "Old copies that the app no longer relies on: N. For each of them, this check read a good copy of what was backed up there, elsewhere on the drive. The app does not know what these files contain now. If you may have changed one on a computer, look at it before you delete it." Then the paths **[fix 5]**. The app has not read these files, so it must not say what they contain or that nothing needs to be done.
 - `FINDING_NOT_SAVED`: "The check stopped because its result could not be saved on this phone. Free some storage, then check again before you back up or rely on this backup."
 - Copying, once every file is done and the final listing runs: "Checking that the earlier copies are still on the drive..."
 - `DRIVE_FAULTY`: "The drive reported errors." (It may now be a single failed listing.)
@@ -731,9 +853,42 @@ System back: Summary, Finished, Checked and Failed go Home; during work it leave
 - AC-72 If that good copy is unreadable, damaged, resized or missing in this check, the known bad copy is in `damaged` and nothing matches.
 - AC-73 Damage or a read error that this check finds is a problem, even if it read a good copy with the same content.
 - AC-74 A check stopped at any storage call, by cancelling or a disconnect, or abandoned at any progress step, lists a copy as replaced only if it had already read the good one.
-- AC-75 A check that is killed after finding only a missing or resized file still leaves the `PROBLEMS` line. For missing files this holds from the end of their group.
+- AC-75 A check that is killed after finding only a missing or resized file still leaves the `PROBLEMS` line. For both this holds from the end of their group.
 - AC-76 No text claims that a copy with a finding is certainly damaged. The texts say to keep the file and try it on a computer if the photo is no longer on the phone.
 - AC-77 The messages about an unreadable index file and a damaged ID file say how to show the hidden folder.
+
+**The backup's own list [fix 3]**
+- AC-78 After a complete result, a run file is removed, emptied, cut short anywhere or changed, or any one of its lines is damaged. The next check reads the rest but does not match, says that part of the list is missing, and leaves the `PROBLEMS` line, also if it is killed right after. After the next complete run, a check ends clean.
+- AC-79 If the list is empty or gone although the phone remembers run files, the result is that of AC-78. Without a remembered list it is "There is no list".
+- AC-80 With no state, with the state of another backup only, or with a state file that was cut short or changed anywhere, a check reads everything, does not match and says that it cannot confirm the list. It leaves no `PROBLEMS` line.
+- AC-81 Run files added by another phone or an interrupted run do not prevent a match, unless one has a damaged line.
+- AC-82 The state is replaced after every run that came to its end, also one with nothing new, and after no other **[fix 4]**. It describes the bytes that were read or written, so a run file lost before the state is saved is noticed too.
+- AC-83 If the state cannot be saved, the next check does not match. If the old state can be neither emptied nor removed, the run is not complete, and says so also if it was stopped for another reason **[fix 4]**.
+- AC-84 A scan gives the same plan with and without a state, apart from `listStatus`.
+- AC-85 A copy whose size differs from its record is in `replaced` once this check has read a good copy, in either order, and the check can match. Until then, and without one, it is in `damaged`, and `PROBLEMS` is set at the end of its group. It never gets a finding.
+- AC-86 **[fix 4]** If another photo was put in the place of a copy on a computer and found there by a scan, and no current record has the old content, every check lists the path as overwritten, also one that is stopped. It can still match and leaves no `PROBLEMS` line. If the file that is there now is lost, it is missing.
+- AC-87 In random histories with lost run files and lines, a match implies an intact copy of every photo that a result promised: all phone photos that the last run that came to its end did not name as failed **[fix 4]**, and all that later stopped runs reported as copied, if they could finish their run file. If a remembered run file was lost or changed, a scan's result or a check has said so before any later match.
+- AC-88 A run file that lists photos no longer on the phone is lost, emptied or damaged, together with those photos. If a scan comes before any check, its summary and its result, also a complete one, say that part of the list was missing. The next check ends clean.
+- AC-89 If that scan or its run is cancelled, fails, is killed or is left at the summary, the next scan and check report the loss again. If the app is killed after the state was replaced but before the result was seen, Home shows the loss. Home goes on showing it until the next complete run.
+- AC-90 A new backup, ordinary later runs, and run files added by another phone cause no warning.
+
+**[fix 4]**
+- AC-91 A run is stopped, and its run file is then lost with the photos in it. The next check does not match. If a list was already lost before that run, scans and checks go on saying so. A stopped run does not make an unknown list known.
+- AC-92 One photo can never be read, or is too large. After one backup and a reconnect, a check can match, and says that the last backup was not complete. It says the same after an interrupted run. If the run file of that backup is lost, the check does not match.
+- AC-93 Files named `._*` next to run files, photos and `backup.txt`, or in `incoming/`, change nothing in a scan, a run or a check, also if they appear between the scan and Start, and are not deleted. Any other extra `.tsv` file still counts.
+- AC-94 Two drives are used in turn. The last result, `PROBLEMS`, `LIST_LOST` and an interrupted run of one never appear for the other, and no run or check on one changes the notes of the other. A new drive shows no last backup.
+- AC-95 If the phone's storage is full when a run starts, nothing is copied, and Home shows the same as before, including a lost list.
+
+**[fix 5]**
+- AC-96 A run shows a photo as copied and then loses the drive or is killed. The drive loses the copy and the run file, and the photo is no longer on the phone. The next check does not match, and the next scan, its result and Home say that part of the list is missing. After that run, a check can match.
+- AC-97 If the photo is still on the phone, it is copied again without any message about a lost list. If only the record was lost, the file is found and not copied again. If copying again fails, the note stays.
+- AC-98 No copy is counted or shown before it is noted. If it cannot be noted, it is not reported as copied, the run stops with `COPY_NOT_NOTED`, and the next scan finds the file.
+- AC-99 The app is killed at any step on the phone, or its storage is full. No copy that was shown is forgotten.
+- AC-100 Notes that were cut short, changed or cannot be read never count as none, or as fewer.
+- AC-101 A copied backup folder has its own list, noted copies and journal. It cannot match before a run has come to its end there, and changes nothing for the first one. Picking the backup folder or its parent gives the same key.
+- AC-102 A path is only called replaced if the later record was adopted. If the app copied the later file, or the record does not say it, the path is missing.
+- AC-103 A check that has read no file never matches.
+- In the random histories of AC-87, everything that was ever shown as copied, also by killed runs, is on the drive at a match, or someone was told of a loss.
 
 ## 12. Build steps
 
@@ -759,6 +914,9 @@ Steps 1 to 10 are done. **Fixes:**
 15. **Screens and journal.** The `PROBLEMS` line and all remaining texts in section 10. AC-67. Defect 6.
 16. **Test again.** AC-68, the commands of step 10, the tester's reproductions of defects 1 to 4 on the emulator, and AC-42 with times for the stamp pass and the final listing.
 17. **Second round (defects A to D of the test report).** `CheckReport.replaced`, `onProblem`, `checkAdvice` and the texts in section 10. AC-69 to AC-77. Done after step 16.
+18. **Third round (defects E and F, and one text of G).** `BackupList.kt`, `ListFiles`, superseded records, the changed rules for another size, and the texts in section 10. AC-78 to AC-90.
+19. **Fourth round (defects H to L, and part of M).** The state after incomplete and stopped runs, `overwritten`, `isClutter`, `Journals`, the atomic start of the journal, and the texts in section 10. AC-91 to AC-95, and the changes to AC-82, AC-83, AC-86 and AC-87.
+20. **Fifth round (defects N to Q).** Noted copies, `COPY_NOT_NOTED`, `notesKey`, `ADOPTED` and `displaced`, and the texts in section 10. AC-96 to AC-103.
 
 ## 13. Testing
 
@@ -772,6 +930,11 @@ The four failing tests in `AfterCheckTest` are right as they stand: **no asserti
 | `PlannerTest`, first AC-45 test | The scan after the repair must list `2023/11/a.jpg` as damaged; it expected an empty list, which is defect 4 |
 | `BackupIndexTest`, `last minute of an unclosed run is suspect` | Replace with the 8 GiB rule. The files there are 5 bytes each, so all four become suspect |
 | `FindingsTest`, AC-49, AC-50 and AC-55 **[fix 2]** | After the original was copied again, a later check lists the bad copy in `replaced`, no longer in `damaged` |
+| `BackupCheckerTest`, `without an index there is nothing to check` **[fix 3]** | Also clears what the phone remembers. With it, a missing list is a lost list (AC-79) |
+| `BackupListTest`, AC-82, AC-86, AC-89 **[fix 4]** | The state also changes after runs that are not complete (D19); superseded records are `overwritten`, not `missing` |
+| `JournalTest`, `RunControllerTest` **[fix 4]** | One journal for each backup; `listLostSince()` gives a time where `listLost()` gave true |
+| `OverwrittenTest`, a copy of the backup folder **[fix 5]** | The first scan of the copy says *unknown*, not *incomplete*: it has no notes, and has lost nothing |
+| `BackupListTest` (AC-80), `RunControllerTest` (AC-94), `CheckAdviceTest` **[fix 5]** | Notes are found by `notesKey`, not by the backup ID |
 | `FakePhone` | Add `stamp(item)`, which is not counted in `opened`. By default it returns the size of the bytes and `modifiedSeconds * 1000`, or 0 if that is null. It can be set per file, to imitate an out-of-date MediaStore |
 | `PlannerTest`, AC-23 | Its 4 GiB files have 1 byte, so set their stamp to the listed size |
 
@@ -827,7 +990,22 @@ Use generated media only. Test partial access through the system dialog. For AC-
   - The phone's list is gone and the `D` record on the drive was lost as well.
   - A finding could not be saved, the user ignored that message, and the app was restarted.
   - A photo was edited keeping its size and modification second, or underneath Android's attribute cache, while MediaStore was out of date (D18).
-  - The drive lost data it had reported as saved after the run was closed properly, for example when unplugged without ejecting. Check backup finds this.
+  - The drive lost data it had reported as saved after the run was closed properly, for example when unplugged without ejecting. A check after reconnecting finds this **[fix 3]**: it misses the files that the list names, and it notices if part of the list itself is gone (D19). It can do so only if this phone still remembers the list. Otherwise it says that it cannot confirm it, and only another scan and backup, followed by a check, can.
+- **A lost part of the list can hide photos that are no longer on the phone [fix 3].** A scan and backup makes the list whole again only for photos that are still on the phone, and the check after it can end clean. The user is told once, by the scan or check that comes first, and Home repeats it, with the date, until the next complete run on this backup. The app cannot tell which photos were lost.
+- If this phone does not remember the list, a loss cannot be told from a normal first scan. The scan then only says that it cannot tell whether earlier photos are still on the drive. If the whole list is gone too, the backup looks new and nothing is said.
+- **A match is possible although a copied photo is gone [fix 5]** in these cases:
+  - Someone was told of the loss, and a later run came to its end. Home repeats the message until the next complete run.
+  - The phone's notes are gone: the app's data was erased, it was installed again, or the phone is another one. The first scan and check say *unknown*, unless the drive has lost everything too. After the next run that comes to its end, a check can match.
+  - The remembered list could not be saved, or the notes are damaged in a way that also hides the copy in question. This is told as *unknown*, not as a loss, and only until the next run that comes to its end.
+  - A computer put another photo in the place of the only copy. The check lists the path as replaced. This is also said if the later file was put there by the app and then lost its record before a scan found it, and an old run file came back afterwards.
+  - The phone lost the file with the noted copies, and nothing else. A missing file cannot be told from one that was never needed.
+  - Another phone recorded the copy, and this phone has not finished a run since (see below).
+  - Two volumes have the same ID and the backup is in the same folder: a drive that was cloned block by block. The app takes them for one drive.
+  - The drive returned the right data to this check and loses it later, or the drive was not reconnected before the check and answered from memory.
+- **A backup folder that was copied or moved [fix 5]** starts without notes. The first check there cannot match. Earlier versions of this document said that shared notes could cause a false alarm but never a false match. That was wrong: the notes of the drive used last could be too short for the other one.
+- **A record from before [fix 5]** does not say whether the app put the file there. If a computer replaced a copy then, every check lists the old path as missing, for good, and does not match.
+- **Two phones, one drive [fix 4].** A phone learns of the other phone's run files only when its own next run comes to its end. If one of them is lost before that together with its photos, only a scan or check on the phone that wrote it notices.
+- A copy that someone replaced by another photo on a computer is listed by every check, for good, but as information.
 - **A copy the app no longer relies on may be intact** (D16). If reads fail while the drive stays mounted, intact copies are listed for good. They are copied again if the photo is still on the phone. If it is not, every check goes on listing the only copy as a problem, and the user has to try it on a computer.
 - After a whole check, Home does not remember that it was clean. A check that was stopped without finding anything leaves no trace on Home either; the text about deleting photos is always there.
 - A file that was moved on the drive and is no longer on the phone cannot be recognised by a scan, so checks go on listing it as missing or moved. A deleted backup of a photo that is no longer on the phone is listed too, which is correct.

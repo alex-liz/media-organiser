@@ -14,7 +14,7 @@ class AfterCheckTest {
     }
 
     private fun path(n: Int) = "${World.BACKUP}/2023/11/$n.jpg"
-    private fun check() = BackupChecker(world.connect(), world.findings).check({ false }) { _, _ -> }
+    private fun check() = BackupChecker(world.connect(), world.findings, world.memory).check({ false }) { _, _ -> }
     private fun goodCopies(): Set<String> = world.stored().values.map(::sha256).toSet()
 
     @Test

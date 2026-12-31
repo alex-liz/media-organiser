@@ -14,7 +14,7 @@ class BackupCheckerTest {
         connect()
     }
 
-    private fun check(cancel: Cancellation = Cancellation { false }) = BackupChecker(world.drive, world.findings).check(cancel) { _, _ -> }
+    private fun check(cancel: Cancellation = Cancellation { false }) = BackupChecker(world.drive, world.findings, world.memory).check(cancel) { _, _ -> }
     private fun path(n: Int) = "${World.BACKUP}/2023/11/$n.jpg"
 
     @Test
@@ -74,6 +74,7 @@ class BackupCheckerTest {
     @Test
     fun `without an index there is nothing to check`() {
         world.runFiles().forEach(world.disk::delete)
+        world.memory.lists.clear() // with a remembered list this is a lost list: see BackupListTest
         assertThrows(BackupException::class.java) { check() }
     }
 
@@ -184,7 +185,7 @@ class BackupCheckerTest {
             world.connect()
             var cancelled = false
             world.drive.fault = { if (it.number == n) fault.also { cancelled = true } else null }
-            val checker = BackupChecker(world.drive, world.findings)
+            val checker = BackupChecker(world.drive, world.findings, world.memory)
             fun verify(report: CheckReport) {
                 if (wasRead(newCopy)) return
                 assertEquals("$fault at $n", emptyList<String>(), report.replaced)
@@ -205,7 +206,7 @@ class BackupCheckerTest {
     @Test
     fun `AC-75 missing and resized files are told at once, known bad ones are not`() {
         var told = 0
-        fun run() = BackupChecker(world.connect(), world.findings, onProblem = { told++ }).check({ false }) { _, _ -> }
+        fun run() = BackupChecker(world.connect(), world.findings, world.memory, onProblem = { told++ }).check({ false }) { _, _ -> }
         replaceCopy()
         run()
         assertEquals(0, told)
@@ -249,5 +250,61 @@ class BackupCheckerTest {
         assertTrue("the good copy was read", wasRead(newCopy))
         assertEquals(emptyList<String>(), report.damaged)
         assertTrue(report.allMatch)
+    }
+
+    @Test
+    fun `AC-85 a copy with another size is replaced only by a copy that this check has read, in either order`() {
+        fun run() = BackupChecker(world.connect(), world.findings, world.memory, onProblem = { told++ }).let { checker ->
+            told = 0
+            checker.check({ false }) { _, _ ->
+                val soFar = checker.snapshot(StopReason.DRIVE_NOT_RESPONDING)
+                if (name(1) in soFar.replaced) assertTrue(world.drive.readToEnd.any { it.endsWith("1_1.jpg") || it.endsWith("first.jpg") })
+            }
+        }
+        world.disk.put(path(1), "short".toByteArray())
+        assertEquals(listOf(name(1)), run().damaged)
+        assertEquals("its group ended without a good copy", 1, told)
+        assertEquals("AC-57: no finding", emptyList<Finding>(), world.findings.all())
+        world.connect()
+        assertTrue(world.backup().isComplete)
+        fun verifyReplaced() = run().let {
+            assertTrue(it.allMatch)
+            assertEquals(listOf(name(1)), it.replaced)
+            assertEquals("only what was read", 5, it.checked)
+            assertEquals(0, told)
+            assertEquals(emptyList<Finding>(), world.findings.all())
+        }
+        verifyReplaced()
+
+        // Without the good copy it is a problem again.
+        val good = world.disk.files().getValue("${World.BACKUP}/$newCopy")
+        world.disk.delete("${World.BACKUP}/$newCopy")
+        run().let {
+            assertEquals(listOf(name(1)), it.damaged)
+            assertEquals(listOf(newCopy), it.missing)
+            assertEquals(emptyList<String>(), it.replaced)
+            assertEquals(1, told)
+        }
+        world.disk.put("${World.BACKUP}/$newCopy", good)
+
+        world.disk.moveOnComputer("${World.BACKUP}/$newCopy", "${World.BACKUP}/2023/01/first.jpg")
+        world.connect()
+        assertTrue(world.backup().isComplete)
+        verifyReplaced()
+    }
+
+    private var told = 0
+
+    @Test
+    fun `AC-85 a check that stops before the good copy was read lists a copy with another size as damaged`() {
+        world.disk.put(path(1), "short".toByteArray())
+        world.connect()
+        assertTrue(world.backup().isComplete)
+        world.connect().fault = { if (it.name == "openRead" && it.path.endsWith(newCopy)) Fault.Disappear else null }
+        val report = check()
+        assertEquals(StopReason.DRIVE_GONE, report.stopped)
+        assertEquals(listOf(name(1)), report.damaged)
+        assertEquals(emptyList<String>(), report.replaced)
+        assertTrue("so the PROBLEMS mark is set", report.hasProblems)
     }
 }

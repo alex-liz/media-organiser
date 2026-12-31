@@ -21,6 +21,8 @@ class TwoPhonesHistoryTest {
     private var changedRuns = 0
     private var otherRuns = 0
     private var excused = 0
+    private var matches = 0
+    private var incompleteLists = 0
 
     private inner class History(seed: Int) {
         val random = Random(seed)
@@ -31,6 +33,8 @@ class TwoPhonesHistoryTest {
 
         /** Damaged files, with the phones that read them to the end on a connection without faults. */
         val damagedPaths = HashMap<String, MutableSet<World>>()
+        /** The photos that the last complete result on each phone covered. */
+        val covered = HashMap<World, Collection<String>>()
         var number = 0
         var faultHappened = false
 
@@ -78,6 +82,7 @@ class TwoPhonesHistoryTest {
                     damagedContent += sha256(world.stored().getValue(path))
                 }
                 else -> world.runFiles().randomOrNull(random)?.let {
+                    if (chance(3)) return disk.delete(it)
                     val lines = disk.files().getValue(it)
                     disk.put(it, lines.copyOf(random.nextInt(lines.size + 1)))
                 }
@@ -134,6 +139,7 @@ class TwoPhonesHistoryTest {
             val stored = world.stored().mapValues { sha256(it.value) }
             val now = world.phone.entries.values.associate { it.item.path to sha256(it.bytes) }
             // A photo that was edited or deleted meanwhile was not promised.
+            covered[world] = listed.filter { (path, sha) -> now[path] == sha }.values
             val missing = listed.filter { (path, sha) -> now[path] == sha && sha !in stored.values }
             if (missing.isEmpty()) return
             val records = atScan.files.values + world.index().files.values
@@ -151,7 +157,13 @@ class TwoPhonesHistoryTest {
             if (chance(4)) world.time += random.nextLong(-30, 31) * 86_400_000
             if (chance(4)) {
                 connect(world)
-                attempt(world) { world.check() }
+                val report = attempt(world) { world.check() }
+                if (report?.list == ListStatus.INCOMPLETE) incompleteLists++
+                if (report?.allMatch == true) {
+                    matches++
+                    val stored = world.stored().values.map(::sha256)
+                    assertEquals("a match, but not on the drive", emptyList<String>(), covered[world].orEmpty().filter { it !in stored })
+                }
             }
             run(world) {
                 if (chance(3)) changeDrive(world)
@@ -170,7 +182,9 @@ class TwoPhonesHistoryTest {
                 throw AssertionError("seed $seed: ${e.message}", e)
             }
         }
+        println("two phones: $matches matches, $incompleteLists incomplete lists")
         println("two phones: $completeRuns complete ($excused with damage this phone could not know of), $changedRuns changed, $otherRuns others")
+        assertTrue("$matches $incompleteLists", matches > 100 && incompleteLists > 100)
         assertTrue("$completeRuns $changedRuns $otherRuns", completeRuns > 1000 && changedRuns > 50 && otherRuns > 50)
     }
 }

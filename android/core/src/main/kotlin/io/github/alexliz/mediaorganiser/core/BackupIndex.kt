@@ -1,6 +1,7 @@
 package io.github.alexliz.mediaorganiser.core
 
 import java.io.Closeable
+import java.security.MessageDigest
 import java.util.zip.CRC32
 
 /** A file in the backup. [path] is relative to the backup folder. */
@@ -10,7 +11,19 @@ data class StoredFile(
     val sha256: String,
     val copiedAtMillis: Long,
     val dateSource: DateSource?,
-)
+    /**
+     * The app found the file and did not put it there, so someone did on a computer. False also for records of older
+     * versions, which do not say it.
+     */
+    val adopted: Boolean = false,
+) {
+    /** The `F` line of an index file, with its CRC and without a line break. */
+    fun toLine(): String = IndexLine.format("F", path, size, sha256, copiedAtMillis, if (adopted) IndexLine.ADOPTED else dateSource)
+
+    companion object {
+        fun parse(line: String): StoredFile? = (IndexLine.parse(line) as? IndexLine.File)?.file
+    }
+}
 
 /** Where content came from on a phone. */
 data class SourceRecord(val sha256: String, val deviceId: String, val phoneModel: String, val item: PhoneItem)
@@ -26,8 +39,20 @@ class BackupIndex(
     val damaged: Set<String>,
     /** The findings that are recorded on the drive. */
     val findings: Set<Finding>,
-    val damagedLines: Int,
+    /** Old records whose path was given other content on a computer, if their own content has no current record at all. */
+    val superseded: List<StoredFile>,
+    /**
+     * The same, but nothing shows that it was done on a computer. The app only stores a copy under a free name, so the
+     * drive had lost the old one before.
+     */
+    val displaced: List<StoredFile>,
+    /** The SHA-256 of all current records, whatever has become of the files. */
+    val contents: Set<String>,
+    /** The number of unreadable lines in each run file. */
+    val damagedLinesByFile: List<Int>,
 ) {
+    val damagedLines: Int get() = damagedLinesByFile.sum()
+
     companion object {
         /** A disconnect can lose recently written data. How much is a matter of bytes, not of time. */
         private const val SUSPECT_BYTES = 8L shl 30
@@ -38,10 +63,12 @@ class BackupIndex(
             val sources = LinkedHashMap<Triple<String, String, String>, SourceRecord>()
             val suspect = HashSet<String>()
             val findings = LinkedHashSet<Finding>()
-            var damaged = 0
+            val superseded = ArrayList<StoredFile>()
+            val displaced = ArrayList<StoredFile>()
+            val damagedLines = ArrayList<Int>()
             for (lines in runFiles) {
                 val stored = ArrayList<StoredFile>()
-                val damagedBefore = damaged
+                var damaged = 0
                 var closed = false
                 for (line in lines) {
                     val record = IndexLine.parse(line)
@@ -59,10 +86,12 @@ class BackupIndex(
                     }
                 }
                 stored.forEach {
-                    files[it.path.ignoringCase()] = it
+                    val old = files.put(it.path.ignoringCase(), it)
+                    if (old != null && old.sha256 != it.sha256) (if (it.adopted) superseded else displaced) += old
                     suspect -= it.path.ignoringCase()
                 }
-                if (!closed || damaged > damagedBefore) {
+                damagedLines += damaged
+                if (!closed || damaged > 0) {
                     var bytes = 0L
                     for (file in stored.asReversed()) {
                         suspect += file.path.ignoringCase()
@@ -71,6 +100,9 @@ class BackupIndex(
                     }
                 }
             }
+            val current = files.values.mapTo(HashSet()) { it.sha256 }
+            val lost = displaced.filter { it.sha256 !in current }.distinctBy { it.sha256 }
+            val lostContents = lost.mapTo(HashSet()) { it.sha256 }
             // Only now, because a finding means the same wherever it stands.
             val bad = (findings + logged).mapTo(HashSet(), ::key)
             val damagedPaths = files.filterValues { key(it.finding) in bad }.keys
@@ -80,7 +112,10 @@ class BackupIndex(
                 suspect = (suspect - damagedPaths).mapTo(HashSet()) { files.getValue(it).path },
                 damaged = damagedPaths.mapTo(HashSet()) { files.getValue(it).path },
                 findings = findings,
-                damagedLines = damaged,
+                superseded = superseded.filter { it.sha256 !in current && it.sha256 !in lostContents }.distinctBy { it.sha256 },
+                displaced = lost,
+                contents = current,
+                damagedLinesByFile = damagedLines,
             )
         }
 
@@ -96,6 +131,9 @@ internal sealed interface IndexLine {
     data class Damaged(val finding: Finding) : IndexLine
 
     companion object {
+        /** Stands in the place of the date source, which an adopted file does not have. */
+        const val ADOPTED = "ADOPTED"
+
         fun format(vararg fields: Any?): String {
             val body = fields.joinToString("\t") { escape(it?.toString().orEmpty()) }
             return "$body\t${crc(body)}"
@@ -111,7 +149,8 @@ internal sealed interface IndexLine {
                     f[0] == "F" && f.size == 6 -> File(
                         StoredFile(
                             path = f[1], size = f[2].toLong(), sha256 = f[3], copiedAtMillis = f[4].toLong(),
-                            dateSource = f[5].ifEmpty { null }?.let(DateSource::valueOf),
+                            dateSource = f[5].takeUnless { it.isEmpty() || it == ADOPTED }?.let(DateSource::valueOf),
+                            adopted = f[5] == ADOPTED,
                         ),
                     )
                     f[0] == "S" && f.size == 11 -> Source(
@@ -171,9 +210,10 @@ class IndexWriter(private val out: DriveOutput, private val now: () -> Long = Sy
     private var unsynced = 0
     private var lastSync = now()
     private var broken = false
+    private val digest = MessageDigest.getInstance("SHA-256")
+    private var size = 0L
 
-    fun add(file: StoredFile) =
-        write("F", file.path, file.size, file.sha256, file.copiedAtMillis, file.dateSource)
+    fun add(file: StoredFile) = writeLine(file.toLine())
 
     fun add(source: SourceRecord) = source.item.let {
         write(
@@ -192,9 +232,12 @@ class IndexWriter(private val out: DriveOutput, private val now: () -> Long = Sy
 
     /** Marks the run as closed normally. */
     fun finish() {
-        guarded { out.stream.write((IndexLine.format("E") + "\n").toByteArray()) }
+        guarded { put(IndexLine.format("E")) }
         sync()
     }
+
+    /** What was written, whatever the drive makes of it later. Call it once, at the end. */
+    fun written(name: String) = RunFile(name, size, digest.digest().toHex(), damagedLines = 0)
 
     /** Never writes, so it is safe after a failure. */
     override fun close() = out.close()
@@ -202,9 +245,16 @@ class IndexWriter(private val out: DriveOutput, private val now: () -> Long = Sy
     private fun write(vararg fields: Any?) = writeLine(IndexLine.format(*fields))
 
     private fun writeLine(line: String) {
-        guarded { out.stream.write((line + "\n").toByteArray()) }
+        guarded { put(line) }
         unsynced++
         if (unsynced >= SYNC_RECORDS || now() - lastSync >= SYNC_MILLIS) sync()
+    }
+
+    private fun put(line: String) {
+        val bytes = (line + "\n").toByteArray()
+        out.stream.write(bytes)
+        digest.update(bytes)
+        size += bytes.size
     }
 
     private fun guarded(action: () -> Unit) {

@@ -4,11 +4,17 @@ package io.github.alexliz.mediaorganiser.core
  * Reads every file in the index and compares its content with the recorded SHA-256. Writes nothing on the drive; bad
  * copies go to [findings] on the phone. Use one instance per check.
  *
- * [onProblem] is called at once for a problem that is no finding: a file that is missing or has another size.
+ * [onProblem] is called for a problem that is no finding: at once if a part of the backup's list is gone, and at the end
+ * of its group for a file that is missing or has another size.
  */
-class BackupChecker(private val drive: Drive, private val findings: FindingLog, private val onProblem: () -> Unit = {}) {
+class BackupChecker(
+    private val drive: Drive,
+    private val findings: FindingLog,
+    private val memory: ListMemory,
+    private val onProblem: () -> Unit = {},
+) {
     @Volatile
-    private var latest = CheckReport(0, emptyList(), emptyList(), emptyList(), emptyList(), null)
+    private var latest = CheckReport(0, emptyList(), emptyList(), emptyList(), emptyList(), emptyList(), null, null)
 
     private class Stop(val reason: StopReason) : Exception()
 
@@ -20,12 +26,28 @@ class BackupChecker(private val drive: Drive, private val findings: FindingLog, 
         if (!drive.isPresent()) throw DriveException(DriveError.GONE, "The drive is not connected.")
         val runs = drive.find(drive.root, BackupFolder.META)?.let { drive.find(it.id, BackupFolder.RUNS) }
         val logged = findings.all()
-        val index = try {
-            if (runs == null) BackupIndex.parse(emptyList()) else BackupFolder.readIndex(drive, runs.id, logged, cancel).index
+        val key = BackupFolder.readId(drive)?.let { notesKey(it, drive.place) }
+        val remembered = key?.let(memory::recall)
+        val copies = key?.let(memory::copies) ?: NotedCopies(emptyList(), allReadable = true)
+        val onDrive = try {
+            runs?.let { BackupFolder.readIndex(drive, it.id, logged, cancel) }
         } catch (_: CancelledException) {
             return snapshot(StopReason.CANCELLED)
         }
-        if (index.files.isEmpty()) throw BackupException("There is no list of backed-up files to check. Scan and back up first.")
+        val index = onDrive?.index ?: BackupIndex.parse(emptyList())
+        if (index.files.isEmpty() && remembered.isNullOrEmpty() && copies == NotedCopies(emptyList(), allReadable = true)) {
+            throw BackupException("There is no list of backed-up files to check. Scan and back up first.")
+        }
+        val list = compareList(onDrive?.list.orEmpty(), remembered)
+            .with(copies, lost = copies.files.any { it.sha256 !in index.contents })
+        // A list that seems incomplete can also be the first sign of a disconnect.
+        if (list != ListStatus.CONFIRMED && !drive.isStillPresent()) return snapshot(StopReason.DRIVE_GONE)
+        latest = latest.copy(list = list, overwritten = index.superseded.map { it.path }.distinct())
+        if (list == ListStatus.INCOMPLETE) onProblem()
+        // For example after a backup whose only photo could not be read.
+        if (index.files.isEmpty() && list == ListStatus.CONFIRMED) {
+            throw BackupException("There are no backed-up photos or videos to check yet. Scan and back up first.")
+        }
 
         return try {
             Check(index, cancel, onProgress).run()
@@ -50,42 +72,57 @@ class BackupChecker(private val drive: Drive, private val findings: FindingLog, 
 
         fun run() {
             onProgress(0, total)
+            if (index.displaced.isNotEmpty()) {
+                latest = latest.copy(missing = index.displaced.map { it.path }.distinct())
+                onProblem()
+            }
             // Sorted first, so that the groups are in the order of their lowest path.
             index.files.values.sortedBy { it.path }.groupBy { it.sha256 }.values.forEach(::checkGroup)
         }
 
         /**
          * Copies with the same content. One that is absent matters only if there is no good copy. One that was already
-         * known to be bad counts as damaged until this check has read a good copy, so that a check that stops in between
-         * claims nothing it has not seen.
+         * known to be bad, or has another size, counts as damaged until this check has read a good copy, so that a check
+         * that stops in between claims nothing it has not seen. No scan counts a file with another size, so it needs no
+         * finding.
          */
         private fun checkGroup(copies: List<StoredFile>) {
             var goodCopy = false
             val absent = ArrayList<String>()
-            val knownBad = ArrayList<String>()
+            val bad = ArrayList<String>()
+            var resized = 0
             for (file in copies) {
                 if (cancel.isCancelled()) throw CancelledException()
                 val before = done
                 when (examine(file)) {
                     Verdict.GOOD -> goodCopy = true
                     Verdict.KNOWN_BAD -> {
-                        knownBad += file.path
+                        bad += file.path
                         latest = latest.copy(damaged = latest.damaged + file.path)
+                    }
+                    Verdict.RESIZED -> {
+                        bad += file.path
+                        resized++
+                        latest = latest.copy(checked = latest.checked + 1, damaged = latest.damaged + file.path)
                     }
                     Verdict.ABSENT -> absent += file.path
                     Verdict.BAD -> Unit
                 }
-                if (goodCopy && knownBad.isNotEmpty()) {
-                    latest = latest.copy(damaged = latest.damaged - knownBad.toSet(), replaced = latest.replaced + knownBad)
-                    knownBad.clear()
+                if (goodCopy && bad.isNotEmpty()) {
+                    latest = latest.copy(
+                        // Only what was read may count towards "all files that were read match".
+                        checked = latest.checked - resized,
+                        damaged = latest.damaged - bad.toSet(), replaced = latest.replaced + bad,
+                    )
+                    bad.clear()
+                    resized = 0
                 }
                 done = before + file.size
                 onProgress(done, total)
             }
-            if (!goodCopy && absent.isNotEmpty()) {
-                latest = latest.copy(missing = latest.missing + absent)
-                onProblem()
-            }
+            if (goodCopy) return
+            latest = latest.copy(missing = latest.missing + absent)
+            if (absent.isNotEmpty() || resized > 0) onProblem()
         }
 
         private fun examine(file: StoredFile): Verdict {
@@ -97,12 +134,9 @@ class BackupChecker(private val drive: Drive, private val findings: FindingLog, 
                         return Verdict.ABSENT
                     }
                     file.path in index.damaged -> return Verdict.KNOWN_BAD
-                    // No finding is needed: a scan does not count a file with another size either.
                     found.size != file.size -> {
                         requirePresent()
-                        latest = latest.copy(checked = latest.checked + 1, damaged = latest.damaged + file.path)
-                        onProblem()
-                        return Verdict.BAD
+                        return Verdict.RESIZED
                     }
                 }
                 drive.hash(found!!.id, buffer, cancel) {
@@ -140,5 +174,5 @@ class BackupChecker(private val drive: Drive, private val findings: FindingLog, 
             }
     }
 
-    private enum class Verdict { GOOD, BAD, KNOWN_BAD, ABSENT }
+    private enum class Verdict { GOOD, BAD, KNOWN_BAD, RESIZED, ABSENT }
 }

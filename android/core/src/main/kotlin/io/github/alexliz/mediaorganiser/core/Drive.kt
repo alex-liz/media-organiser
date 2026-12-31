@@ -32,6 +32,9 @@ interface Drive {
     /** The backup folder. */
     val root: DocId
 
+    /** Where the backup folder is, among all drives and folders. See [notesKey]. */
+    val place: DocId get() = root
+
     /** True only if this is still the same connection to the same backup. */
     fun isPresent(): Boolean
 

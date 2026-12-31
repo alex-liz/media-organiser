@@ -107,7 +107,7 @@ object BackupFolder {
 
     /** Deletes what an interrupted run left behind. Files that cannot be deleted are left for the next scan. */
     internal fun cleanIncoming(drive: Drive, layout: Layout) {
-        drive.list(layout.incoming).filterNot { it.isFolder }.forEach {
+        drive.list(layout.incoming).filterNot { it.isFolder || isClutter(it.name) }.forEach {
             try {
                 drive.deleteFile(it.id)
             } catch (e: DriveException) {
@@ -127,8 +127,8 @@ object BackupFolder {
         probe
     }
 
-    /** [runFiles] holds the names of everything in the folder, to notice later that another run has used the drive. */
-    internal class IndexOnDrive(val index: BackupIndex, val runFiles: Set<String>)
+    /** [runFiles] holds the [runNames], to notice later that another run has used the drive. */
+    internal class IndexOnDrive(val index: BackupIndex, val runFiles: Set<String>, val list: List<RunFile>)
 
     /**
      * [logged] holds the findings that the phone knows. Lines that are missing or damaged only cost time. A file that
@@ -137,26 +137,34 @@ object BackupFolder {
      */
     internal fun readIndex(drive: Drive, runs: DocId, logged: Collection<Finding>, cancel: Cancellation): IndexOnDrive {
         val entries = drive.list(runs)
-        val lines = entries
-            .filter { !it.isFolder && it.name.endsWith(".tsv") }
-            .sortedBy { it.name }
-            .map { file ->
-                cancel.check()
-                try {
-                    val text = onDrive { drive.openRead(file.id).use { it.readBytes() } }.toString(Charsets.UTF_8)
-                    text.removeSuffix("\n").split('\n').filterNot { it.isEmpty() && text.isEmpty() }
-                } catch (e: DriveException) {
-                    if (e.error == DriveError.GONE || !drive.isPresent()) throw DriveException(DriveError.GONE, "The drive disconnected.", e)
-                    throw BackupException(
-                        "The file $META/$RUNS/${file.name} on the drive could not be read. It is part of the backup's own " +
-                            "list, not one of your photos or videos. Reconnect the drive and try again. If this message stays, " +
-                            "delete that one file on a computer, then scan. The app then compares the files themselves, " +
-                            "which takes longer. $HIDDEN",
-                    )
-                }
+        val files = entries.filter { !it.isFolder && it.name.endsWith(".tsv") && !isClutter(it.name) }.sortedBy { it.name }
+        val read = ArrayList<RunFile>()
+        val lines = files.map { file ->
+            cancel.check()
+            val content = try {
+                onDrive { drive.openRead(file.id).use { it.readBytes() } }
+            } catch (e: DriveException) {
+                if (e.error == DriveError.GONE || !drive.isPresent()) throw DriveException(DriveError.GONE, "The drive disconnected.", e)
+                throw BackupException(
+                    "The file $META/$RUNS/${file.name} on the drive could not be read. It is part of the backup's own " +
+                        "list, not one of your photos or videos. Reconnect the drive and try again. If this message stays, " +
+                        "delete that one file on a computer, then scan. The app then compares the files themselves, " +
+                        "which takes longer. $HIDDEN",
+                )
             }
-        return IndexOnDrive(BackupIndex.parse(lines, logged), entries.mapTo(HashSet()) { it.name })
+            val sha256 = MessageDigest.getInstance("SHA-256").digest(content).toHex()
+            read += RunFile(file.name, content.size.toLong(), sha256, damagedLines = 0)
+            val text = content.toString(Charsets.UTF_8)
+            text.removeSuffix("\n").split('\n').filterNot { it.isEmpty() && text.isEmpty() }
+        }
+        val index = BackupIndex.parse(lines, logged)
+        val list = read.zip(index.damagedLinesByFile) { file, damaged -> file.copy(damagedLines = damaged) }
+        return IndexOnDrive(index, runNames(entries), list)
     }
+
+    /** The names of everything in `runs/`, except for what a computer adds on its own. */
+    internal fun runNames(entries: List<DriveEntry>): Set<String> =
+        entries.map { it.name }.filterNotTo(HashSet(), ::isClutter)
 
     private fun createId(drive: Drive, root: DocId): String {
         val layout = layout(drive, root)
@@ -198,6 +206,13 @@ object BackupFolder {
         return buffer.copyOf(size)
     }
 }
+
+/**
+ * Files that a computer adds on its own, even next to the app's own files. macOS puts a file `._name` next to each file
+ * that it copies to exFAT or FAT32. The app never uses, counts or deletes them. [SafeName] gives no copy such a name.
+ */
+internal fun isClutter(name: String): Boolean =
+    name.equals(".DS_Store", ignoreCase = true) || name.equals("Thumbs.db", ignoreCase = true) || name.startsWith("._")
 
 /** This many drive I/O errors or failed read-backs end a run: the drive or its connection is not reliable. */
 internal const val MAX_DRIVE_FAULTS = 3

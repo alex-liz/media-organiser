@@ -23,6 +23,7 @@ interface CopyListener {
 class Copier(
     private val phone: PhoneMedia,
     private val drive: Drive,
+    private val memory: ListMemory,
     private val dates: DateResolver,
     private val mode: FolderMode,
     private val deviceId: String,
@@ -32,6 +33,9 @@ class Copier(
     // Written by the copying thread, read by snapshot() from another one.
     private val outcomes = ConcurrentHashMap<PhoneItem, ItemResult>()
     private val bytesCopied = AtomicLong()
+
+    @Volatile
+    private var written: RunFile? = null
 
     /** Never throws for a problem with a file, the phone or the drive. The caller checks photo access afterwards. */
     fun run(plan: BackupPlan, cancel: Cancellation, listener: CopyListener): BackupResult {
@@ -48,7 +52,7 @@ class Copier(
     fun snapshot(plan: BackupPlan, stopped: StopReason?): BackupResult = BackupResult(
         plan = plan,
         items = plan.jobs.flatMap { it.items }.map { outcomes[it] ?: ItemResult(it, Outcome.NOT_ATTEMPTED, null, null) },
-        bytesCopied = bytesCopied.get(), stopped = stopped, accessStillFull = true,
+        bytesCopied = bytesCopied.get(), written = written, stopped = stopped, accessStillFull = true,
     )
 
     private class Stop(val reason: StopReason) : Exception()
@@ -85,12 +89,14 @@ class Copier(
         private var temporaryName = ""
 
         fun run(): StopReason? {
+            val name: String
             try {
                 if (!drive.isPresent()) throw Stop(StopReason.DRIVE_GONE)
                 val runs = runFilesOnDrive()
                 if (runs == null || runs != plan.runFiles) throw Stop(StopReason.BACKUP_CHANGED)
                 layout = BackupFolder.layout(drive)
-                val file = drive.createFile(layout.runs, runFileName(runs))
+                name = runFileName(runs)
+                val file = drive.createFile(layout.runs, name)
                 index = IndexWriter(drive.openWrite(file.id), now)
             } catch (e: DriveException) {
                 return stopForIndex(e)
@@ -108,13 +114,18 @@ class Copier(
                 stopForIndex(e)
             }
             // Last, so that the next scan reads the newest files again if the drive disconnects during the listing.
+            var finished = false
             try {
-                if (stopped != StopReason.DRIVE_GONE) onDrive { index.finish() }
+                if (stopped != StopReason.DRIVE_GONE) {
+                    onDrive { index.finish() }
+                    finished = true
+                }
             } catch (e: DriveException) {
                 if (stopped == null) stopped = stopForIndex(e)
             }
             try {
                 onDrive { index.close() }
+                if (finished) written = index.written(name)
             } catch (e: DriveException) {
                 if (stopped == null) stopped = stopForIndex(e)
             }
@@ -125,7 +136,7 @@ class Copier(
         private fun runFilesOnDrive(): Set<String>? {
             val meta = drive.find(drive.root, BackupFolder.META) ?: return null
             val runs = drive.find(meta.id, BackupFolder.RUNS) ?: return null
-            return drive.list(runs.id).mapTo(HashSet()) { it.name }
+            return BackupFolder.runNames(drive.list(runs.id))
         }
 
         /** Names decide the order of the index files, so a new one must sort last, also when the clock was set back. */
@@ -194,6 +205,10 @@ class Copier(
                 copy(job)
             } catch (_: CancelledException) {
                 stop = StopReason.CANCELLED
+            } catch (_: CopyNotNoted) {
+                // The next scan finds the file on the drive.
+                record(job, Outcome.FAILED, null, "The phone could not note this copy.")
+                stop = StopReason.COPY_NOT_NOTED
             } catch (e: IndexFailed) {
                 // The file itself is safely on the drive and already counted as copied.
                 throw Stop(stopForIndex(e.cause as DriveException))
@@ -227,13 +242,16 @@ class Copier(
             if (placed == null || placed.size != size) {
                 throw DriveException(DriveError.IO, "The drive did not keep the file \"$folderPath/$name\" correctly.")
             }
-            bytesCopied.addAndGet(size)
             val path = "$folderPath/$name"
+            val file = StoredFile(path, size, sha256, now(), date?.source)
+            // Before anyone hears of it. The run file may never be closed, and the drive can lose it with the copy.
+            memory.addCopy(plan.notesKey, file)
+            bytesCopied.addAndGet(size)
             record(job, Outcome.COPIED, path, null)
             stored[path] = size
             try {
                 onDrive {
-                    index.add(StoredFile(path, size, sha256, now(), date?.source))
+                    index.add(file)
                     job.items.forEach { index.add(source(it, sha256)) }
                 }
             } catch (e: DriveException) {

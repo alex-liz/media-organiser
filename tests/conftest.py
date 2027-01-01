@@ -12,7 +12,8 @@ from datetime import datetime
 @pytest.fixture
 def temp_dir():
     """Create a temporary directory for testing."""
-    temp_path = Path(tempfile.mkdtemp())
+    # Resolved, because the temporary folder is a link on macOS and a short name on Windows
+    temp_path = Path(tempfile.mkdtemp()).resolve()
     yield temp_path
     shutil.rmtree(temp_path)
 

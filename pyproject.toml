@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "media-organiser"
+description = "Organise photos and videos by date and remove duplicates"
+readme = "README.md"
+requires-python = ">=3.10"
+dynamic = ["version", "dependencies", "optional-dependencies"]
+
+# The repository folder itself is the package, so every part of it is listed here.
+[tool.setuptools]
+packages = ["media_organiser", "media_organiser.config", "media_organiser.core", "media_organiser.utils"]
+
+[tool.setuptools.package-dir]
+media_organiser = "."
+
+[tool.setuptools.dynamic]
+version = { attr = "media_organiser.__version__" }
+dependencies = { file = ["requirements.txt"] }
+optional-dependencies.dev = { file = ["requirements-dev.txt"] }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

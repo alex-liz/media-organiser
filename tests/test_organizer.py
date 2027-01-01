@@ -3,7 +3,7 @@ Tests for media organizer.
 """
 
 import pytest
-from media_organiser.core.organizer import MediaOrganiser, OrganizeMode
+from media_organiser.core.organiser import MediaOrganiser, OrganizeMode
 
 
 class TestMediaOrganiser:

@@ -24,18 +24,18 @@ except ImportError:
 class DateExtractor:
     """Extract dates from media files using multiple methods."""
 
-    # Date patterns in filenames
+    # Date patterns in filenames. The groups are joined with '-' before the format is applied.
     DATE_PATTERNS = [
         # YYYY-MM-DD or YYYY_MM_DD
         (r'(\d{4})[-_](\d{2})[-_](\d{2})', '%Y-%m-%d'),
         # YYYYMMDD
-        (r'(\d{4})(\d{2})(\d{2})', '%Y%m%d'),
+        (r'(\d{4})(\d{2})(\d{2})', '%Y-%m-%d'),
         # DD-MM-YYYY or DD_MM_YYYY
         (r'(\d{2})[-_](\d{2})[-_](\d{4})', '%d-%m-%Y'),
         # IMG_YYYYMMDD
-        (r'IMG[_-](\d{4})(\d{2})(\d{2})', '%Y%m%d'),
+        (r'IMG[_-](\d{4})(\d{2})(\d{2})', '%Y-%m-%d'),
         # VID_YYYYMMDD
-        (r'VID[_-](\d{4})(\d{2})(\d{2})', '%Y%m%d'),
+        (r'VID[_-](\d{4})(\d{2})(\d{2})', '%Y-%m-%d'),
     ]
 
     def __init__(self):

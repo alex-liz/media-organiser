@@ -1,0 +1,52 @@
+name: Android
+
+on:
+  push:
+    paths: ['android/**', '.github/workflows/android.yml']
+  pull_request:
+    paths: ['android/**', '.github/workflows/android.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: android
+
+    steps:
+    - uses: actions/checkout@v7
+
+    - name: Set up Java
+      uses: actions/setup-java@v6
+      with:
+        distribution: temurin
+        java-version: '17'
+        cache: gradle
+
+    # The tests in src/androidTest need a phone or emulator with a virtual USB drive, so here they are only compiled.
+    - name: Test, check and build
+      run: >
+        ./gradlew --continue
+        :core:test :app:testDebugUnitTest :app:lintDebug
+        :app:assembleDebug :app:assembleDebugAndroidTest
+
+    - name: Upload reports
+      if: failure()
+      uses: actions/upload-artifact@v7
+      with:
+        name: android-reports
+        path: android/*/build/reports/
+        retention-days: 14
+
+    # Signed with a debug key that is new in each run, so it cannot update an app that is already installed.
+    - name: Upload test build
+      uses: actions/upload-artifact@v7
+      with:
+        name: media-organiser-debug-apk
+        path: android/app/build/outputs/apk/debug/app-debug.apk
+        if-no-files-found: error
+        retention-days: 14

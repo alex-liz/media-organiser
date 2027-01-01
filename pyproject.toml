@@ -20,6 +20,3 @@ media_organiser = "."
 version = { attr = "media_organiser.__version__" }
 dependencies = { file = ["requirements.txt"] }
 optional-dependencies.dev = { file = ["requirements-dev.txt"] }
-
-[tool.pytest.ini_options]
-testpaths = ["tests"]

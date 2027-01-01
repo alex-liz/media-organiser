@@ -31,6 +31,7 @@ Files are in `core/src/main/kotlin/io/github/alexliz/mediaorganiser/core/` or `a
 - The same after a kill between placing a file and noting it: in E, 1 of 12 kills during copies of small files left such a file, and after `COPY_NOT_NOTED` the next summary did count the file.
 - **Cause:** only copies are noted (`Copier.kt`, before `outcomes`), not files that a scan finds without a record (`Planner.kt`, `adoptUnlisted`). They are safe only once a run has ended. A note for each adopted file without one, before the summary is shown, would close it.
 - Unlikely, and the texts of both unfinished runs say not to delete anything.
+- **Still open.** Since 2027-01-01 the test is skipped with `@Ignore`, so that the automatic run on GitHub shows new failures. Remove that line with the fix.
 
 ### T. Low: "There is no file in the place" is wrong if another photo is there
 - **Steps (E):** as for P, or a copy that was replaced on a computer while an older build was in use. The check lists `2025/06/X.jpg` as missing: "There is no file in the place where the app put the copy."
